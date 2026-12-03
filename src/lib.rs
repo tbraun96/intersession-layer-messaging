@@ -14,18 +14,27 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+mod backend;
 pub mod capabilities;
 pub mod compression;
+mod expiry;
 pub mod frame;
+mod frontier;
+mod inbound;
 pub mod local_delivery;
 mod negotiation;
 pub mod options;
+pub mod queues;
+mod skip;
 mod wire_path;
+
+pub use backend::{Backend, QueueKind, Queued};
+pub use queues::{Expired, ExpiryReport, QueueLimitKind, QueueLimits, QueueLimitsError, Queues};
 
 pub use capabilities::PeerCapabilities;
 pub use compression::{Codec, CodecSet, CompressionError, CompressionHint, DynamicCompression};
@@ -124,6 +133,12 @@ pub(crate) fn platform_timestamp_secs() -> u64 {
 pub(crate) fn platform_timestamp_secs() -> u64 {
     // js_sys::Date::now() returns milliseconds since epoch
     (js_sys::Date::now() / 1000.0) as u64
+}
+
+/// Milliseconds since the unix epoch: what a backend stamps a queued row with,
+/// and what the queue TTLs are measured against.
+pub fn platform_timestamp_millis() -> u64 {
+    platform_timestamp_micros() / 1000
 }
 
 /// Microseconds since the unix epoch, for seeding a fresh id space.
@@ -279,8 +294,18 @@ impl<M: MessageMetadata> Payload<M> {
 
 #[derive(Debug)]
 pub enum NetworkError<T> {
-    SendFailed { reason: String, message: T },
+    SendFailed {
+        reason: String,
+        message: T,
+    },
     ConnectionError(String),
+    /// Refused at the door: the queue is at a cap from `QueueLimits`. No id
+    /// was consumed, so the run stays contiguous.
+    QueueFull {
+        limit: QueueLimitKind,
+        queued: usize,
+        message: T,
+    },
     BackendError(BackendError<T>),
     ShutdownFailed(String),
     SystemShutdown,
@@ -298,78 +323,6 @@ pub enum DeliveryError {
     NoReceiver,
     ChannelClosed,
     BadInput,
-}
-
-// Modified Backend trait to handle both outbound and inbound messages
-#[async_trait]
-#[auto_impl::auto_impl(&, Arc, Box)]
-/// Each local client that uses a backend needs to have a different backend in order
-/// to not have collisions in the message tracker
-pub trait Backend<M: MessageMetadata>: Send + Sync {
-    async fn store_outbound(&self, message: M) -> Result<(), BackendError<M>>;
-    async fn store_inbound(&self, message: M) -> Result<(), BackendError<M>>;
-    async fn clear_message_inbound(
-        &self,
-        peer_id: M::PeerId,
-        message_id: M::MessageId,
-    ) -> Result<(), BackendError<M>>;
-    async fn clear_message_outbound(
-        &self,
-        peer_id: M::PeerId,
-        message_id: M::MessageId,
-    ) -> Result<(), BackendError<M>>;
-    /// Clear several outbound messages for one peer in ONE operation.
-    ///
-    /// Deliberately has no default implementation. A default that looped over
-    /// `clear_message_outbound` would compile everywhere and leave every
-    /// backend on the slow path -- which is the bug this exists to remove, and
-    /// nothing would have said so. Acknowledgement here is cumulative, so a
-    /// single ACK routinely covers a whole send window; a backend that stores
-    /// its queue as one blob then paid a full read+write per covered id, i.e.
-    /// O(window) round trips and O(window^2) bytes for one ACK.
-    async fn clear_messages_outbound(
-        &self,
-        peer_id: M::PeerId,
-        message_ids: &[M::MessageId],
-    ) -> Result<(), BackendError<M>>;
-    async fn get_pending_outbound(&self) -> Result<Vec<M>, BackendError<M>>;
-    async fn get_pending_inbound(&self) -> Result<Vec<M>, BackendError<M>>;
-    // Simple K/V interface for tracker state
-    async fn store_value(&self, key: &str, value: &[u8]) -> Result<(), BackendError<M>>;
-    async fn load_value(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError<M>>;
-
-    /// Store several key/value pairs in ONE operation.
-    ///
-    /// Deliberately has no default implementation, for the same reason as
-    /// `clear_messages_outbound`: a default that looped over `store_value`
-    /// would compile everywhere and leave every backend paying a round trip per
-    /// key, which is the cost this exists to remove, and nothing would say so.
-    ///
-    /// The inbound path is why. Every arriving message writes the receipt map
-    /// and the per-peer high-water mark, and it does so inline in the single
-    /// sequential listener -- so each extra round trip is another 5s window in
-    /// which one lost response freezes ALL inbound processing, ACKs included,
-    /// and the senders start retransmitting.
-    async fn store_values_batched(
-        &self,
-        entries: &[(&str, Vec<u8>)],
-    ) -> Result<(), BackendError<M>>;
-
-    /// Load multiple values in a single batched operation.
-    /// Default implementation calls load_value() sequentially for backwards compatibility.
-    /// Implementations should override this with a batched network call to avoid
-    /// sequential await blocking (especially important in WASM where async yields
-    /// can block the JavaScript event loop).
-    async fn load_values_batched(
-        &self,
-        keys: &[&str],
-    ) -> Result<Vec<Option<Vec<u8>>>, BackendError<M>> {
-        let mut results = Vec::with_capacity(keys.len());
-        for key in keys {
-            results.push(self.load_value(key).await?);
-        }
-        Ok(results)
-    }
 }
 
 const MAX_MAP_SIZE: usize = 1000;
@@ -413,44 +366,13 @@ const MAX_MAP_SIZE: usize = 1000;
 /// that pin ordering and non-loss pass either way.
 const SEND_WINDOW: usize = 8;
 
-/// How long a message may be held waiting for the gap beneath it to fill.
-///
-/// Generous on purpose: the sender retransmits its head every
-/// `RETRANSMIT_AFTER_BLOCKS` cycles (about a second) and clears its state
-/// entirely after `MAX_CONSECUTIVE_BLOCKS` (about ten), so a gap that can be
-/// filled is filled long before this. Passing it means the missing id is not
-/// coming, and a conversation that never moves again is a worse outcome than
-/// one delivery out of order announced at `warn!`.
-const GAP_PATIENCE_SECS: u64 = 20;
-
-/// How many undelivered messages one peer may have queued before sends to it
-/// are refused.
-///
-/// Stop-and-wait never gives up: a peer that stops acknowledging keeps its head
-/// retransmitting and its queue growing for as long as the application keeps
-/// sending. Nothing capped it and nothing aged it, so the backend grew without
-/// bound — in the browser, until the tab died.
-///
-/// REFUSED, not dropped. Discarding a queued message would put a hole in the id
-/// run, and acknowledgement is cumulative: the receiver would hold everything
-/// behind the hole until gap patience fired and then skip the missing id
-/// permanently. Refusing at the door mints no id, so the run stays contiguous
-/// and the CALLER learns — which is the difference between a message that failed
-/// and a message that vanished.
-///
-/// Ten times the largest burst the suite sends (96), so this bounds a wedged
-/// link and never a working one.
-const MAX_PENDING_PER_PEER: usize = 1024;
-
 const RETRANSMIT_AFTER_BLOCKS: u32 = 5;
 
 /// Max consecutive blocks before clearing stale state for a peer.
 ///
 /// This is the "the peer came back with fresh state" case, not packet loss --
-/// retransmission above handles that. It throws away `last_acked`, so every
-/// message the peer already confirmed can be sent again; that is a reasonable
-/// thing to do once a link has been silent through fifty cycles and a wrong
-/// thing to do as a routine response to a dropped ACK.
+/// retransmission above handles that. It forgets what was SENT, so every
+/// unacknowledged message goes out again, and never what was acknowledged.
 const MAX_CONSECUTIVE_BLOCKS: u32 = 50;
 
 pub struct ILM<M, B, L, N>
@@ -500,6 +422,11 @@ where
     /// What each peer may be sent beyond the legacy frames, and the ACKs
     /// waiting to ride on the next frame to it.
     negotiation: Arc<Negotiation<M>>,
+    limits: QueueLimits,
+    on_expired: Arc<dyn ExpiryReport<M>>,
+    /// Rows in the inbound queue: set from each full read, counted up per
+    /// stored arrival in between, so the total cap costs no extra read.
+    inbound_queued: Arc<AtomicUsize>,
 }
 
 impl<M, B, L, N> Drop for ILM<M, B, L, N>
@@ -543,6 +470,7 @@ where
         local_delivery: L,
         network: N,
         options: IlmOptions,
+        queues: Queues<M>,
     ) -> Result<Self, BackendError<M>> {
         let (poll_inbound_tx, poll_inbound_rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
         let (poll_outbound_tx, poll_outbound_rx) =
@@ -565,6 +493,9 @@ where
             outbound_may_have_work: Arc::new(AtomicBool::new(true)),
             inbound_may_have_work: Arc::new(AtomicBool::new(true)),
             negotiation: Arc::new(Negotiation::new(&options)),
+            limits: queues.limits,
+            on_expired: queues.on_expired,
+            inbound_queued: Arc::new(AtomicUsize::new(0)),
         };
 
         this.spawn_background_tasks(poll_inbound_rx, poll_outbound_rx);
@@ -589,6 +520,9 @@ where
             inbound_may_have_work: self.inbound_may_have_work.clone(),
             owns_background_task: false,
             negotiation: self.negotiation.clone(),
+            limits: self.limits,
+            on_expired: self.on_expired.clone(),
+            inbound_queued: self.inbound_queued.clone(),
         }
     }
 
@@ -708,10 +642,9 @@ where
                     }
 
                     // See the outbound twin. The inbound queue must keep being
-                    // examined while it holds anything -- a message parked
-                    // behind a gap is released by the GAP_PATIENCE timer, not by
-                    // an event -- so the hint stays true for as long as the
-                    // queue is non-empty, and only an empty one stops the polls.
+                    // examined while it holds anything, so the hint stays true
+                    // for as long as the queue is non-empty, and only an empty
+                    // one stops the polls.
                     if !nudged && !this.inbound_may_have_work.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -753,6 +686,7 @@ where
                 }
             };
 
+            let expiry_handle_fused = this.run_expiry_sweeps().fuse();
             // Use futures::select! for WASM compatibility instead of tokio::select!
             let outbound_handle_fused = outbound_handle.fuse();
             let inbound_handle_fused = inbound_handle.fuse();
@@ -762,7 +696,8 @@ where
                 outbound_handle_fused,
                 inbound_handle_fused,
                 network_io_handle_fused,
-                peer_polling_handle_fused
+                peer_polling_handle_fused,
+                expiry_handle_fused
             );
             select! {
                 _ = outbound_handle_fused => {
@@ -776,6 +711,9 @@ where
                 },
                 _ = peer_polling_handle_fused => {
                     this.log_task_ended("Peer polling");
+                },
+                _ = expiry_handle_fused => {
+                    this.log_task_ended("Queue expiry");
                 },
             }
 
@@ -810,18 +748,9 @@ where
                 .iter()
                 .filter(|id| !connected_peers_previous.contains(id))
             {
-                // Include what we last received FROM this peer, so they can detect
-                // if we missed any of their messages
-                let last_received_from_peer = self.tracker.get_last_received_from(peer_id);
-                log::info!(target: "ism", "[RESYNC] Sending Poll to peer {peer_id:?} with last_received_from_peer={last_received_from_peer:?}");
-                if let Err(e) = self
-                    .send_control(Payload::Poll {
-                        from_id: self.network.local_id(),
-                        to_id: *peer_id,
-                        last_received_from_peer,
-                    })
-                    .await
-                {
+                // Our delivery frontier for this peer, so it can tell what we
+                // missed, and any expiry it has not acknowledged (skip.rs).
+                if let Err(e) = self.send_poll(*peer_id).await {
                     log::error!(target: "ism", "Failed to send poll to new peer: {e:?}");
                     break;
                 }
@@ -901,6 +830,21 @@ where
                 // Sort messages by MessageId
                 let messages = messages.into_iter().sorted_by_key(|r| r.message_id()).unique_by(|r| r.message_id()).collect::<Vec<_>>();
 
+                // Never send below the acknowledged frontier. A row there is one
+                // whose clear failed or whose ACK came implicitly from a Poll;
+                // the peer has it, so it is cleared, not retransmitted.
+                let acked = self.tracker.last_acked.get(&peer_id).map(|v| *v);
+                let (covered, messages): (Vec<M>, Vec<M>) = messages
+                    .into_iter()
+                    .partition(|m| acked.is_some_and(|a| m.message_id() <= a));
+                if !covered.is_empty() {
+                    let ids: Vec<M::MessageId> = covered.iter().map(|m| m.message_id()).collect();
+                    log::debug!(target: "ism", "[ILM-OUTBOUND] CID {local_cid} -> peer {peer_id}: clearing {} already-acknowledged row(s)", ids.len());
+                    if let Err(e) = self.backend.clear_messages_outbound(peer_id, &ids).await {
+                        log::error!(target: "ism", "Failed to clear acknowledged messages {ids:?}: {e:?}");
+                    }
+                }
+
                 // One message at a time per peer, and STOP at the first that
                 // cannot go. That is what keeps the wire ordered.
                 //
@@ -958,7 +902,7 @@ where
                 // open from the start, losing the true first message would make
                 // the second look like the beginning, and acknowledging it would
                 // cumulatively retire the one that was lost.
-                let window: usize = if acked_upto.is_some() { SEND_WINDOW } else { 1 };
+                let window: usize = if self.tracker.window_open(&peer_id) { SEND_WINDOW } else { 1 };
                 let mut budget: usize = window.saturating_sub(outstanding);
                 // The head does the block accounting; the messages behind it
                 // are not "blocked", they are simply not its turn.
@@ -991,6 +935,13 @@ where
                         if budget == 0 {
                             log::debug!(target: "ism", "[ILM-SEND] CID {local_cid} -> peer {peer_id}: window full at {window}, {queued} queued");
                             break 'peer;
+                        }
+                        // The peer must hear of an expiry before what follows it,
+                        // or it holds this message behind the hole.
+                        if !head_accounted && budget == window && self.tracker.outstanding_skip(&peer_id).is_some() {
+                            if let Err(e) = self.send_poll(peer_id).await {
+                                log::debug!(target: "ism", "[ILM-SKIP] could not send the expiry notice to peer {peer_id}: {e:?}");
+                            }
                         }
                         log::info!(target: "ism", "[ILM-SEND] CID {local_cid} -> peer {peer_id}: SENDING msg_id={message_id}");
                         if let Err(e) = self.send_data(msg).await {
@@ -1054,11 +1005,9 @@ where
                         // because at that point sending the same message again
                         // is the thing that has already failed fifty times.
                         if current_count >= MAX_CONSECUTIVE_BLOCKS {
-                            log::warn!(target: "ism", "[ILM-BLOCKED-RECOVERY] CID {local_cid} -> peer {peer_id}: clearing stale state after {current_count} consecutive blocks, {queued} queued for this peer");
-                            self.tracker.last_sent.remove(&peer_id);
-                            self.tracker.last_acked.remove(&peer_id);
-                            if let Err(e) = self.tracker.sync_backend().await {
-                                log::error!(target: "ism", "[ILM-BLOCKED-RECOVERY] Failed to sync backend: {:?}", e);
+                            log::warn!(target: "ism", "[ILM-BLOCKED-RECOVERY] CID {local_cid} -> peer {peer_id}: re-sending everything unacknowledged after {current_count} consecutive blocks, {queued} queued for this peer");
+                            if let Err(e) = self.tracker.reset_for_resend(peer_id).await {
+                                log::error!(target: "ism", "[ILM-BLOCKED-RECOVERY] Failed to persist the reset: {:?}", e);
                             }
                             self.blocked_count.remove(&peer_id);
                             // Let the next cycle start over with clean state.
@@ -1083,6 +1032,13 @@ where
                             // link, and at one per second per peer a `warn!`
                             // has the same cost as the blocked line above.
                             log::info!(target: "ism", "[ILM-RETRANSMIT] CID {local_cid} -> peer {peer_id}: msg_id={message_id}, unacknowledged for {current_count} cycles");
+                            // A head the peer will not deliver may be waiting on
+                            // an expiry it never heard about: repeat it.
+                            if self.tracker.outstanding_skip(&peer_id).is_some() {
+                                if let Err(e) = self.send_poll(peer_id).await {
+                                    log::debug!(target: "ism", "[ILM-SKIP] could not repeat the expiry notice to peer {peer_id}: {e:?}");
+                                }
+                            }
                             if let Err(e) = self.send_data(msg).await {
                                 if self.backoff.send_failed(peer_id) {
                                     log::error!(target: "ism", "[ILM-RETRANSMIT] FAILED: {:?}; backing off, messages stay queued", e);
@@ -1105,243 +1061,10 @@ where
         }).await
     }
 
-    async fn process_inbound(&self) {
-        let pending_messages = match self.backend.get_pending_inbound().await {
-            Ok(messages) => messages,
-            Err(e) => {
-                log::error!(target: "ism", "Failed to get pending inbound messages: {e:?}");
-                // See the outbound twin: a failed read is not an empty queue.
-                return;
-            }
-        };
-
-        self.inbound_may_have_work
-            .store(!pending_messages.is_empty(), Ordering::Relaxed);
-
-        // De-duplicate by (source, id) — NOT by id alone.
-        //
-        // Message IDs come from `get_next_id`, which keeps a counter PER PEER,
-        // so every peer's ids start at zero and collide with every other
-        // peer's. De-duplicating the whole inbound queue on the id alone
-        // therefore dropped one peer's message from the batch whenever another
-        // peer had a message with the same number pending.
-        //
-        // Not data loss, and worth being precise about: the delivered message
-        // is cleared from the backend afterwards, so the one that lost the tie
-        // is still pending on the next poll and is delivered then. The effect
-        // was a needless one-cycle delay per collision, and a de-duplication
-        // rule that disagreed with the backend, which has always keyed inbound
-        // by (source_id, message_id).
-        //
-        // The outbound path already does this correctly, because there the
-        // de-duplication runs after the messages are grouped by peer.
-        let pending_messages: Vec<M> = pending_messages
-            .into_iter()
-            .sorted_by_key(|r| r.message_id())
-            .unique_by(|r| (r.source_id(), r.message_id()))
-            .collect();
-
-        log::trace!(target: "ism", "~~~Processing inbound messages: {pending_messages:?}");
-
-        // Grouped by sender, ascending, because deliverability is per peer.
-        //
-        // The batch above is sorted by message id alone, and ids are per-peer
-        // counters, so two peers' streams interleave in it. Walking that order
-        // and asking "is this the next id from its sender" would answer for
-        // whichever sender happened to sort adjacent.
-        let mut by_peer: std::collections::HashMap<M::PeerId, Vec<M>> =
-            std::collections::HashMap::new();
-        for message in pending_messages {
-            by_peer
-                .entry(message.source_id())
-                .or_default()
-                .push(message);
-        }
-        for group in by_peer.values_mut() {
-            group.sort_by_key(|m| m.message_id());
-        }
-
-        if let Some(delivery) = self.local_delivery.lock().await.as_ref() {
-            for (peer_id, group) in by_peer {
-                for (position, message) in group.into_iter().enumerate() {
-                    let message_id = message.message_id();
-                    let first_pending = position == 0;
-
-                    // Already delivered, in this process or a previous one.
-                    //
-                    // Asked of the DURABLE frontier rather than the in-memory
-                    // `has_delivered` set, because that set does not survive a
-                    // restart: after one, a retransmission of an old message
-                    // would fall through to the gap check below, be held as
-                    // "not next", never acknowledged, and retransmitted for as
-                    // long as the process lived.
-                    if self.tracker.safe_to_ack(&peer_id, &message_id) {
-                        // Unless it is one the frontier was advanced PAST
-                        // without ever delivering. That id is below the
-                        // frontier and has never reached the application, so
-                        // treating it as a duplicate is what turned the
-                        // gap-patience delivery into permanent loss. Deliver it
-                        // late -- ordering was already broken by the delivery
-                        // that skipped it, and a message out of order beats a
-                        // message gone.
-                        let mut delivered_late = false;
-                        if self.tracker.was_skipped(&peer_id, &message_id) {
-                            log::warn!(target: "ism", "[ILM-INBOUND] Late delivery of skipped msg_id={message_id} from peer {peer_id}");
-                            // `delivery` is the binding from the enclosing
-                            // `if let` -- re-locking `local_delivery` here
-                            // would deadlock on a lock this scope already holds.
-                            if let Err(e) = delivery.deliver(message.clone()).await {
-                                // Left in the backend and still marked skipped,
-                                // so the next cycle tries again.
-                                log::error!(target: "ism", "[ILM-INBOUND] Failed to deliver late msg_id={message_id}: {e:?}");
-                                continue;
-                            }
-                            self.tracker
-                                .has_delivered
-                                .insert((peer_id, message_id), platform_timestamp_secs());
-                            self.tracker.clear_skipped(&peer_id, &message_id);
-                            delivered_late = true;
-                        }
-
-                        // Re-ACK, do NOT just drop it.
-                        //
-                        // A duplicate arriving means the sender never saw our
-                        // first ACK, so it is still waiting on this exact id.
-                        // Suppressing the ACK is what makes retransmission
-                        // useless; re-ACKing is what makes it idempotent.
-                        if delivered_late {
-                            log::info!(target: "ism", "[ILM-ACK] ACKing late-delivered msg_id={message_id} to peer {peer_id}");
-                        } else {
-                            log::info!(target: "ism", "[ILM-ACK] Re-ACKing already-delivered msg_id={message_id} to peer {peer_id}");
-                        }
-                        self.acknowledge(&message).await;
-                        if let Err(e) = self
-                            .backend
-                            .clear_message_inbound(peer_id, message_id)
-                            .await
-                        {
-                            log::error!(target: "ism", "Failed to clear delivered message: {e:?}");
-                        }
-                        continue;
-                    }
-
-                    // A gap. Hold it, and hold everything behind it.
-                    //
-                    // More than one message is in flight per peer now, so 5 can
-                    // arrive while 4 is still on the wire. Delivering 5 would be
-                    // out of order — revfs applies operations in the order it
-                    // receives them, and a write landing before the create it
-                    // belongs to is worse than a slow sync. Worse still, the ACK
-                    // that follows delivery is CUMULATIVE: acknowledging 5
-                    // retires 4 at the sender, which will then never send it
-                    // again. That is silent, permanent loss.
-                    //
-                    // Held, not dropped: it stays in the backend and is
-                    // delivered on the cycle after the gap fills. The group is
-                    // ascending, so nothing behind this one is contiguous
-                    // either.
-                    if !self
-                        .tracker
-                        .is_next_deliverable(&peer_id, &message_id, first_pending)
-                    {
-                        if self
-                            .tracker
-                            .held_too_long(&peer_id, &message_id, GAP_PATIENCE_SECS)
-                        {
-                            // Loud, because advancing the frontier to this id
-                            // acknowledges the gap beneath it and the sender
-                            // will never send it again.
-                            //
-                            // Recorded before delivering, while the frontier
-                            // still marks the bottom of the gap. It used to be
-                            // a permanent loss: when the missing id finally did
-                            // arrive -- which is exactly what the
-                            // BLOCKED-RECOVERY stall produces once it clears --
-                            // `safe_to_ack` called it already-delivered, so it
-                            // was re-ACKed and cleared and never reached the
-                            // application. Late and out of order beats gone.
-                            self.tracker.record_skipped_gap(&peer_id, &message_id);
-                            log::warn!(target: "ism", "[ILM-INBOUND] Delivering msg_id={message_id} from peer {peer_id} out of order after {GAP_PATIENCE_SECS}s: the id beneath it never arrived");
-                        } else {
-                            log::debug!(target: "ism", "[ILM-INBOUND] Holding msg_id={message_id} from peer {peer_id}: waiting for the gap beneath it");
-                            break;
-                        }
-                    }
-
-                    match delivery.deliver(message.clone()).await {
-                        Ok(()) => {
-                            log::info!(target: "ism", "[ILM-INBOUND] Delivered msg_id={message_id} from peer {peer_id}");
-                            self.tracker
-                                .has_delivered
-                                .insert((peer_id, message_id), platform_timestamp_secs());
-
-                            // An id leaves `skipped` the moment it is
-                            // delivered, by WHICHEVER path delivered it. The
-                            // late-delivery branch above is not the only way
-                            // out: if the out-of-order deliver fails, the
-                            // frontier stays put, and a missing id arriving
-                            // before the retry succeeds is delivered here, in
-                            // order, having already been recorded as skipped.
-                            // Left behind, that entry both leaks and re-delivers
-                            // the message if it is ever retransmitted.
-                            self.tracker.clear_skipped(&peer_id, &message_id);
-
-                            // BEFORE the ACK. The ACK says "everything up to
-                            // here is delivered", and the frontier is what makes
-                            // that true.
-                            if let Err(e) = self.tracker.mark_delivered(peer_id, message_id).await {
-                                log::error!(target: "ism", "Failed to advance the delivery frontier: {e:?}");
-                            }
-
-                            log::info!(target: "ism", "[ILM-ACK] Sending ACK for msg_id={message_id} to peer {peer_id}");
-                            self.acknowledge(&message).await;
-
-                            if let Err(e) = self
-                                .backend
-                                .clear_message_inbound(peer_id, message_id)
-                                .await
-                            {
-                                log::error!(target: "ism", "Failed to clear delivered message: {e:?}");
-                            }
-                        }
-                        Err(e) => {
-                            // Left in the backend and the frontier not advanced,
-                            // so the next cycle tries this same id again rather
-                            // than stepping over it.
-                            log::error!(target: "ism", "Failed to deliver message {message:?}: {e:?}");
-                            break;
-                        }
-                    }
-                }
-            }
-        } else {
-            log::warn!(target: "ism", "Unable to deliver messages since local delivery has been dropped");
-        }
-    }
-
-    // Modify process_network_messages to update the tracker
-    /// Backdate when a message was received, so `held_too_long` fires without a
-    /// test waiting out `GAP_PATIENCE_SECS`.
-    ///
-    /// Feature-gated and narrow on purpose: the alternative was making the whole
-    /// tracker public, and the gap-patience path is worth testing without a
-    /// twenty-second sleep in the suite.
-    #[cfg(feature = "testing")]
-    pub fn backdate_receipt_for_tests(
-        &self,
-        peer_id: M::PeerId,
-        message_id: M::MessageId,
-        received_at_secs: u64,
-    ) {
-        self.tracker
-            .received_messages
-            .insert((peer_id, message_id), received_at_secs);
-    }
-
     /// Direct access to the tracker, for tests that need to drive its
     /// bookkeeping (eviction, frontiers) without staging the network traffic
-    /// that would produce it. Feature-gated for the same reason as
-    /// `backdate_receipt_for_tests`.
+    /// that would produce it. Feature-gated: the alternative is making the
+    /// tracker public.
     #[cfg(feature = "testing")]
     pub fn tracker_for_tests(&self) -> &crate::message_tracker::MessageTracker<M, B> {
         &self.tracker
@@ -1350,8 +1073,7 @@ where
     /// The next id this peer would be given, without consuming it.
     ///
     /// Feature-gated and read-only, for the same reason as
-    /// `backdate_receipt_for_tests`: the alternative is exposing the whole
-    /// tracker. A test that asserts a refused send did not burn an id needs to
+    /// `tracker_for_tests`. A test that asserts a refused send did not burn an id needs to
     /// see the counter, and minting one to look at it would be the very thing
     /// under test.
     #[cfg(feature = "testing")]
@@ -1386,11 +1108,9 @@ where
                     // fully reset our tracking state for that peer to allow fresh communication.
                     // This handles the case where the sender has stale state from before disconnect.
                     if last_received_from_peer.is_none() {
-                        log::info!(target: "ism", "[RESYNC] Peer {from_id:?} reports fresh state - clearing our tracking");
-                        self.tracker.last_sent.remove(&from_id);
-                        self.tracker.last_acked.remove(&from_id);
-                        if let Err(e) = self.tracker.sync_backend().await {
-                            log::error!(target: "ism", "[RESYNC] Failed to sync backend after clearing: {:?}", e);
+                        log::info!(target: "ism", "[RESYNC] Peer {from_id:?} reports fresh state - re-sending everything it has not acknowledged");
+                        if let Err(e) = self.tracker.reset_for_resend(from_id).await {
+                            log::error!(target: "ism", "[RESYNC] Failed to persist the reset: {:?}", e);
                         }
                     } else if let Some(their_received) = last_received_from_peer {
                         // CRITICAL: Update last_acked based on what peer reports receiving.
@@ -1496,11 +1216,25 @@ where
                         let source_id = msg.source_id();
                         let message_id = msg.message_id();
 
+                        // The total cap, except for the one message that can be
+                        // delivered at once: refusing the id a full queue of held
+                        // messages is waiting on would wedge it for good.
+                        let queued = self.inbound_queued.load(Ordering::Relaxed);
+                        if queued >= self.limits.max_pending_total()
+                            && !self
+                                .tracker
+                                .is_next_deliverable(&source_id, &message_id, false)
+                        {
+                            log::warn!(target: "ism", "[ILM-INBOUND] Refusing msg_id={message_id} from {source_id}: {queued} inbound rows already queued; unacknowledged, so it will be sent again");
+                            return true;
+                        }
+
                         if let Err(e) = self.backend.store_inbound(msg).await {
                             // Deliberately NOT marked received: leaving the
                             // sender un-ACKed is what makes this recoverable.
                             log::error!(target: "ism", "Failed to store inbound message, leaving it unacknowledged so the sender retries: {e:?}");
                         } else {
+                            self.inbound_queued.fetch_add(1, Ordering::Relaxed);
                             // One store round trip, not two. See `record_arrival`.
                             if let Err(e) = self.tracker.record_arrival(source_id, message_id).await
                             {
@@ -1628,8 +1362,8 @@ where
                 // The id was minted above but the message never entered the
                 // queue, so nothing will ever carry it. The receiver consumes
                 // ids in order: it would hold the NEXT message behind the
-                // missing one for GAP_PATIENCE_SECS before giving up. Handing
-                // the number back costs nothing and removes the stall.
+                // missing one until it expired at this end. Handing the number
+                // back costs nothing and removes the stall.
                 //
                 // Reclaiming is best-effort by design -- see
                 // `release_unused_id`, which refuses to rewind past a
@@ -1666,25 +1400,31 @@ where
         }
 
         if self.can_run() {
-            // Backpressure, before an id is minted. See MAX_PENDING_PER_PEER.
+            // Backpressure. REFUSED, not dropped: discarding a queued message
+            // would put a hole in the id run, and the caller learns which
+            // message failed rather than one vanishing. A failed read refuses
+            // too -- a queue that cannot be counted cannot be bounded.
             let destination = message.destination_id();
-            let queued = self
-                .backend
-                .get_pending_outbound()
-                .await
-                .map(|pending| {
-                    pending
-                        .iter()
-                        .filter(|m| m.destination_id() == destination)
-                        .count()
-                })
-                .unwrap_or(0);
-            if queued >= MAX_PENDING_PER_PEER {
-                log::warn!(target: "ism", "[ILM-OUTBOUND] Refusing send to peer {destination:?}: {queued} already queued and undelivered");
-                return Err(NetworkError::SendFailed {
-                    reason: format!(
-                        "{queued} messages are already queued and unacknowledged for this peer"
-                    ),
+            let pending = match self.backend.get_pending_outbound().await {
+                Ok(pending) => pending,
+                Err(err) => return Err(NetworkError::BackendError(err)),
+            };
+            let for_peer = pending
+                .iter()
+                .filter(|m| m.destination_id() == destination)
+                .count();
+            let refused = if for_peer >= self.limits.max_pending_per_peer() {
+                Some((QueueLimitKind::PerPeer, for_peer))
+            } else if pending.len() >= self.limits.max_pending_total() {
+                Some((QueueLimitKind::Total, pending.len()))
+            } else {
+                None
+            };
+            if let Some((limit, queued)) = refused {
+                log::warn!(target: "ism", "[ILM-OUTBOUND] Refusing send to peer {destination:?}: {queued} already queued and unacknowledged ({limit:?} cap)");
+                return Err(NetworkError::QueueFull {
+                    limit,
+                    queued,
                     message,
                 });
             }

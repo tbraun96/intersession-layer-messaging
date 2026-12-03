@@ -11,6 +11,7 @@
 //! news again, and this pins that difference -- a warning that fires once per
 //! stuck link rather than once per cycle.
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::ILM;
@@ -63,6 +64,7 @@ async fn a_blocked_peer_warns_once_however_long_it_waits() {
         alice_tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");

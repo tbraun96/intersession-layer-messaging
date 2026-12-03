@@ -8,6 +8,7 @@
 
 mod support;
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::{
     DynamicCompression, FrameExtensions, IlmOptions, OutboundFrame, Payload, PeerCapabilities,
@@ -46,6 +47,7 @@ async fn only_a_peer_that_advertised_internal_http_is_reported_as_carrying_it() 
         alice_tx,
         network.add_peer(ALICE).await,
         SERVES_IHTTP,
+        test_queues(),
     )
     .await
     .expect("alice");
@@ -54,6 +56,7 @@ async fn only_a_peer_that_advertised_internal_http_is_reported_as_carrying_it() 
         bob_tx,
         network.add_peer(BOB).await,
         SERVES_IHTTP,
+        test_queues(),
     )
     .await
     .expect("bob");
@@ -62,6 +65,7 @@ async fn only_a_peer_that_advertised_internal_http_is_reported_as_carrying_it() 
         carol_tx,
         network.add_peer(CAROL).await,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("carol");
@@ -106,6 +110,7 @@ async fn a_peer_that_stops_advertising_internal_http_loses_it_at_once() {
         alice_tx,
         network.add_peer(ALICE).await,
         SERVES_IHTTP,
+        test_queues(),
     )
     .await
     .expect("alice");

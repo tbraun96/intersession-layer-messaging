@@ -12,6 +12,7 @@
 //! arrives, the rest never do, and the sender's UI shows all of them as sent
 //! because sending is all it ever got to do.
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::InboundFrame;
@@ -58,9 +59,15 @@ async fn a_retransmitted_message_is_acknowledged_again() {
     let local = network.add_peer(LOCAL).await;
 
     let (tx, mut rx) = citadel_io::tokio::sync::mpsc::unbounded_channel::<TestMessage>();
-    let _ilm = ILM::new(backend.clone(), tx, local, IlmOptions::LEGACY)
-        .await
-        .expect("construct ILM");
+    let _ilm = ILM::new(
+        backend.clone(),
+        tx,
+        local,
+        IlmOptions::LEGACY,
+        test_queues(),
+    )
+    .await
+    .expect("construct ILM");
 
     // First pass: delivered to the application, and acknowledged.
     let delivered = citadel_io::tokio::time::timeout(Duration::from_secs(10), rx.recv())

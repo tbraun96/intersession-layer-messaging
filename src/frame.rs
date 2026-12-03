@@ -33,6 +33,16 @@ pub enum FrameExtensions<Id> {
     /// On an Ack or Poll: this node's capabilities, carried where a legacy
     /// peer does not look. Never on a data frame.
     Advertise(PeerCapabilities),
+    /// On a Poll only: the advertisement, plus this node's statement that every
+    /// id at or below `expired_through` toward the receiver expired unsent and
+    /// will never come. The receiver moves its delivery frontier past them
+    /// instead of holding everything behind the hole. A transport carries it
+    /// where a legacy peer does not look, so a legacy peer reads the plain
+    /// advertisement and nothing else.
+    AdvertiseAndSkip {
+        capabilities: PeerCapabilities,
+        expired_through: Id,
+    },
     /// On a data frame, and ONLY toward a peer that has advertised every
     /// extension used here. A transport encodes this in a format legacy peers
     /// cannot read, which is why ILM is the only thing that produces it.
@@ -70,6 +80,9 @@ pub struct InboundFrame<M: MessageMetadata> {
     pub evidence: CapabilityEvidence,
     /// A cumulative ACK from the payload's sender, folded into its data frame.
     pub piggybacked_ack: Option<M::MessageId>,
+    /// On a Poll: the sender expired everything it had for us at or below this
+    /// id. See `FrameExtensions::AdvertiseAndSkip`.
+    pub expired_through: Option<M::MessageId>,
 }
 
 impl<M: MessageMetadata> InboundFrame<M> {
@@ -86,6 +99,7 @@ impl<M: MessageMetadata> InboundFrame<M> {
             payload,
             evidence,
             piggybacked_ack: None,
+            expired_through: None,
         }
     }
 
@@ -105,6 +119,15 @@ impl<M: MessageMetadata> InboundFrame<M> {
             FrameExtensions::Advertise(capabilities) => {
                 if matches!(frame.evidence, CapabilityEvidence::Advertised(_)) {
                     frame.evidence = CapabilityEvidence::Advertised(capabilities);
+                }
+            }
+            FrameExtensions::AdvertiseAndSkip {
+                capabilities,
+                expired_through,
+            } => {
+                if matches!(frame.payload, Payload::Poll { .. }) {
+                    frame.evidence = CapabilityEvidence::Advertised(capabilities);
+                    frame.expired_through = Some(expired_through);
                 }
             }
             FrameExtensions::Negotiated {

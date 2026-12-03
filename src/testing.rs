@@ -1,358 +1,12 @@
-use crate::{
-    Backend, BackendError, InboundFrame, MessageMetadata, NetworkError, OutboundFrame, Payload,
-    UnderlyingSessionTransport,
-};
-use async_trait::async_trait;
-use citadel_io::tokio::sync::{Mutex, RwLock};
-use itertools::Itertools;
+use crate::MessageMetadata;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
 
-// Example InMemoryBackend implementation
-#[derive(Clone)]
-pub struct InMemoryBackend<M: MessageMetadata> {
-    outbound: Mailbox<M::PeerId, M::MessageId, M>,
-    inbound: Mailbox<M::PeerId, M::MessageId, M>,
-    /// How many times the pending queues have been read.
-    ///
-    /// A leaked background loop is invisible from the outside except by what it
-    /// keeps doing to shared state, and reading the pending queues every poll
-    /// cycle is what it does. Counting them lets a test tell a stopped loop
-    /// from a running one.
-    reads: Arc<std::sync::atomic::AtomicUsize>,
-    /// How many separate outbound-clear OPERATIONS have been issued.
-    ///
-    /// One per call, whether that call clears one id or a hundred. On a
-    /// blob-backed store each operation is a full queue read plus a full queue
-    /// write, so this counts round trips, not messages -- which is the thing a
-    /// cumulative ACK used to multiply.
-    clear_ops: Arc<std::sync::atomic::AtomicUsize>,
-    /// How many key/value store OPERATIONS have been issued -- one per call,
-    /// whether it writes one key or five. Counts round trips, which is what the
-    /// inbound path pays per message.
-    store_ops: Arc<std::sync::atomic::AtomicUsize>,
-    /// The tracker's key/value state, in memory on EVERY target.
-    ///
-    /// On native this was a directory of `<key>.bin` files, so every
-    /// `store_value` was a synchronous `std::fs::write` on a tokio worker.
-    /// Two of those writes sit on a message's critical path: the sender's
-    /// `mark_sent`, issued right after the network send, and the receiver's
-    /// `record_arrival`, issued right before the inbound nudge. On
-    /// ubuntu-latest one write in a few hundred stalled for 60-250ms, and the
-    /// sender's stall held the receiver too -- its task had just been woken
-    /// into the sender's worker LIFO slot, which no other worker may steal --
-    /// so a single idle send waited out the whole write. Nothing in the nudge
-    /// path was at fault; the ILM's own test backend was blocking the runtime.
-    ///
-    /// Shared through the `Arc`, so a clone of the backend still sees the same
-    /// state -- which is all the persistence-between-sessions tests need.
-    key_value_store: Arc<RwLock<HashMap<String, Vec<u8>>>>,
-}
-
-type Mailbox<PeerId, MessageId, Message> = Arc<RwLock<HashMap<(PeerId, MessageId), Message>>>;
-
-impl<M: MessageMetadata> InMemoryBackend<M> {
-    /// How many times the pending queues have been read. See the field.
-    /// How many key/value store operations have been issued. See the field.
-    pub fn store_ops(&self) -> usize {
-        self.store_ops.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// How many outbound-clear operations have been issued. See the field.
-    pub fn clear_ops(&self) -> usize {
-        self.clear_ops.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn reads(&self) -> usize {
-        self.reads.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn new() -> Self {
-        Self {
-            outbound: Arc::new(RwLock::new(HashMap::new())),
-            inbound: Arc::new(RwLock::new(HashMap::new())),
-            reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            clear_ops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            store_ops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            key_value_store: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-}
-
-impl<M: MessageMetadata> Default for InMemoryBackend<M> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl<M: MessageMetadata + Clone + Send + Sync + 'static> Backend<M> for InMemoryBackend<M> {
-    async fn store_outbound(&self, message: M) -> Result<(), BackendError<M>> {
-        let mut outbound = self.outbound.write().await;
-        let (source_id, destination_id, message_id) = (
-            message.source_id(),
-            message.destination_id(),
-            message.message_id(),
-        );
-
-        if outbound
-            .insert((destination_id, message_id), message)
-            .is_some()
-        {
-            log::warn!(target: "ism",
-                "Overwriting existing message in outbound storage dest={}/id={}",
-                source_id,
-                message_id
-            );
-        }
-        Ok(())
-    }
-
-    async fn store_inbound(&self, message: M) -> Result<(), BackendError<M>> {
-        let mut inbound = self.inbound.write().await;
-        let (source_id, message_id) = (message.source_id(), message.message_id());
-
-        if inbound.insert((source_id, message_id), message).is_some() {
-            log::warn!(target: "ism",
-                "Overwriting existing message in inbound storage src={}/id={}",
-                source_id,
-                message_id
-            );
-        }
-        Ok(())
-    }
-
-    async fn clear_message_inbound(
-        &self,
-        peer_id: M::PeerId,
-        message_id: M::MessageId,
-    ) -> Result<(), BackendError<M>> {
-        // Try to remove from both outbound and inbound
-        let mut inbound = self.inbound.write().await;
-        if inbound.remove(&(peer_id, message_id)).is_none() {
-            log::warn!(target: "ism",
-                "Failed to clear message from inbound storage src={}/id={}",
-                peer_id,
-                message_id
-            );
-        }
-
-        Ok(())
-    }
-
-    async fn clear_message_outbound(
-        &self,
-        peer_id: M::PeerId,
-        message_id: M::MessageId,
-    ) -> Result<(), BackendError<M>> {
-        self.clear_ops
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut outbound = self.outbound.write().await;
-        if outbound.remove(&(peer_id, message_id)).is_none() {
-            log::warn!(target: "ism",
-                "Failed to clear message from outbound storage dest={}/id={}",
-                peer_id,
-                message_id
-            );
-        }
-
-        Ok(())
-    }
-
-    async fn clear_messages_outbound(
-        &self,
-        peer_id: M::PeerId,
-        message_ids: &[M::MessageId],
-    ) -> Result<(), BackendError<M>> {
-        // One lock acquisition for the whole set. The in-memory map is not the
-        // backend the batching exists for, but taking the lock once still makes
-        // the removal atomic with respect to a concurrent reader -- which is
-        // what the blob-backed backend gets from doing this in one write.
-        self.clear_ops
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut outbound = self.outbound.write().await;
-        for message_id in message_ids {
-            if outbound.remove(&(peer_id, *message_id)).is_none() {
-                log::warn!(target: "ism",
-                    "Failed to clear message from outbound storage dest={}/id={}",
-                    peer_id,
-                    message_id
-                );
-            }
-        }
-        Ok(())
-    }
-
-    async fn get_pending_outbound(&self) -> Result<Vec<M>, BackendError<M>> {
-        self.reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let outbound = self.outbound.read().await;
-        Ok(outbound.values().cloned().collect())
-    }
-
-    async fn get_pending_inbound(&self) -> Result<Vec<M>, BackendError<M>> {
-        self.reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let inbound = self.inbound.read().await;
-        Ok(inbound.values().cloned().collect())
-    }
-
-    async fn store_values_batched(
-        &self,
-        entries: &[(&str, Vec<u8>)],
-    ) -> Result<(), BackendError<M>> {
-        // One operation for the whole set. The in-memory backend is not the one
-        // the batching exists for, but counting it as ONE is what lets a test
-        // measure round trips rather than keys.
-        self.store_ops
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        for (key, value) in entries {
-            self.store_value_inner(key, value).await?;
-        }
-        Ok(())
-    }
-
-    async fn store_value(&self, key: &str, value: &[u8]) -> Result<(), BackendError<M>> {
-        self.store_ops
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.store_value_inner(key, value).await
-    }
-
-    async fn load_value(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError<M>> {
-        self.load_value_inner(key).await
-    }
-}
-
-pub struct InMemoryNetwork<M: MessageMetadata> {
-    messages: InMemoryMessageQueue<M::PeerId, M>,
-    my_rx: Arc<Mutex<citadel_io::tokio::sync::mpsc::UnboundedReceiver<InboundFrame<M>>>>,
-    my_id: M::PeerId,
-    /// How many times `next_message` has resolved to None, i.e. been polled on a
-    /// closed transport. A caller that treats close as terminal reads 1; one that
-    /// spins reads whatever it managed before the test looked.
-    closed_polls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-pub type InMemoryMessageQueue<PeerId, M> =
-    Arc<RwLock<HashMap<PeerId, citadel_io::tokio::sync::mpsc::UnboundedSender<InboundFrame<M>>>>>;
-
-impl<M: MessageMetadata> Clone for InMemoryNetwork<M> {
-    fn clone(&self) -> Self {
-        Self {
-            messages: self.messages.clone(),
-            my_rx: self.my_rx.clone(),
-            my_id: self.my_id,
-            closed_polls: self.closed_polls.clone(),
-        }
-    }
-}
-
-impl<M: MessageMetadata> Default for InMemoryNetwork<M> {
-    fn default() -> Self {
-        let (_tx, rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
-        Self {
-            messages: Arc::new(RwLock::new(Default::default())),
-            my_rx: Arc::new(Mutex::new(rx)),
-            my_id: M::PeerId::default(),
-            closed_polls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }
-    }
-}
-
-impl<M: MessageMetadata> InMemoryNetwork<M> {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub async fn add_peer(&self, id: M::PeerId) -> Self {
-        let (tx, rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
-        self.messages.write().await.insert(id, tx);
-        Self {
-            messages: self.messages.clone(),
-            my_rx: Arc::new(Mutex::new(rx)),
-            my_id: id,
-            closed_polls: self.closed_polls.clone(),
-        }
-    }
-
-    /// Drop a peer's sender, closing the receiver that peer is listening on.
-    ///
-    /// The transport's senders live in a shared map, so dropping a returned
-    /// `InMemoryNetwork` handle closes nothing — every clone, including the one
-    /// inside an ILM, keeps the map alive. This is the only way a test can put
-    /// the transport into the state production reaches on `close_connection()`,
-    /// where `next_message()` is `Ready(None)` on every poll.
-    pub async fn disconnect_peer(&self, id: M::PeerId) {
-        self.messages.write().await.remove(&id);
-    }
-
-    /// How many times this transport has been polled after closing.
-    pub fn closed_polls(&self) -> usize {
-        self.closed_polls.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Deliver `message` to `id` exactly as a legacy peer would frame it.
-    pub async fn send_to_peer(
-        &self,
-        id: M::PeerId,
-        message: Payload<M>,
-    ) -> Result<(), NetworkError<OutboundFrame<M>>> {
-        self.deliver_frame(id, OutboundFrame::legacy(message)).await
-    }
-
-    async fn deliver_frame(
-        &self,
-        id: M::PeerId,
-        frame: OutboundFrame<M>,
-    ) -> Result<(), NetworkError<OutboundFrame<M>>> {
-        if let Some(tx) = self.messages.read().await.get(&id) {
-            tx.send(InboundFrame::delivered(frame))
-                .map_err(|err| NetworkError::SendFailed {
-                    reason: err.to_string(),
-                    message: OutboundFrame::legacy(err.0.payload),
-                })
-        } else {
-            Err(NetworkError::ConnectionError("Peer not found".into()))
-        }
-    }
-}
-
-#[async_trait]
-impl<M: MessageMetadata> UnderlyingSessionTransport for InMemoryNetwork<M> {
-    type Message = M;
-
-    async fn next_message(&self) -> Option<InboundFrame<Self::Message>> {
-        let next = self.my_rx.lock().await.recv().await;
-        if next.is_none() {
-            self.closed_polls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        next
-    }
-
-    async fn send_message(
-        &self,
-        frame: OutboundFrame<Self::Message>,
-    ) -> Result<(), NetworkError<OutboundFrame<M>>> {
-        let peer_id = frame.payload.destination_id();
-        self.deliver_frame(peer_id, frame).await
-    }
-
-    async fn connected_peers(&self) -> Vec<<Self::Message as MessageMetadata>::PeerId> {
-        self.messages
-            .read()
-            .await
-            .keys()
-            .cloned()
-            .sorted()
-            .collect()
-    }
-
-    fn local_id(&self) -> <Self::Message as MessageMetadata>::PeerId {
-        self.my_id
-    }
-}
+mod backend;
+mod flaky;
+pub use backend::{test_queues, InMemoryBackend, TEST_LIMITS};
+pub use flaky::{Fault, FlakyBackend};
+mod network;
+pub use network::{InMemoryMessageQueue, InMemoryNetwork};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TestMessage {
@@ -409,26 +63,9 @@ impl MessageMetadata for TestMessage {
     }
 }
 
-impl<M: MessageMetadata> InMemoryBackend<M> {
-    /// The actual write. Split from the trait method so
-    /// `store_values_batched` can reuse it without counting a second
-    /// operation -- the counter measures ROUND TRIPS, not keys.
-    async fn store_value_inner(&self, key: &str, value: &[u8]) -> Result<(), BackendError<M>> {
-        // In memory, never the filesystem: see the field. A blocking write on
-        // a worker thread is exactly the stall this backend must not add.
-        let mut store = self.key_value_store.write().await;
-        store.insert(key.to_string(), value.to_vec());
-        Ok(())
-    }
-    async fn load_value_inner(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError<M>> {
-        let store = self.key_value_store.read().await;
-        Ok(store.get(key).cloned())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
+    use crate::testing::{test_queues, InMemoryBackend, InMemoryNetwork, TestMessage};
     use crate::{Backend, BackendError, IlmOptions, MessageMetadata, NetworkError, Payload, ILM};
     use async_trait::async_trait;
     use citadel_io::tokio::time::sleep;
@@ -452,10 +89,10 @@ mod tests {
         let (tx1, mut rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let messenger1 = ILM::new(backend1, tx1, network1, IlmOptions::LEGACY)
+        let messenger1 = ILM::new(backend1, tx1, network1, IlmOptions::LEGACY, test_queues())
             .await
             .unwrap();
-        let messenger2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY)
+        let messenger2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY, test_queues())
             .await
             .unwrap();
 
@@ -488,9 +125,15 @@ mod tests {
             let network = network.add_peer(this_peer_id).await;
             let backend = InMemoryBackend::<TestMessage>::default();
             let (tx, mut rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
-            let message_system = ILM::new(backend, tx, network.clone(), IlmOptions::LEGACY)
-                .await
-                .unwrap();
+            let message_system = ILM::new(
+                backend,
+                tx,
+                network.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
 
             let future = async move {
                 let message_contents = vec![1, 2, 3];
@@ -542,9 +185,15 @@ mod tests {
         let backend = InMemoryBackend::<TestMessage>::default();
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend, tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system = ILM::new(
+            backend,
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         let message = TestMessage {
             source_id: 1,
@@ -563,9 +212,15 @@ mod tests {
         let backend = InMemoryBackend::<TestMessage>::default();
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend, tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system = ILM::new(
+            backend,
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         let message = TestMessage {
             source_id: 2, // Mismatched source ID
@@ -584,9 +239,15 @@ mod tests {
         let backend = InMemoryBackend::<TestMessage>::default();
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend.clone(), tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system = ILM::new(
+            backend.clone(),
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         let message = TestMessage {
             source_id: 1,
@@ -627,10 +288,16 @@ mod tests {
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend, tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY)
+        let message_system = ILM::new(
+            backend,
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY, test_queues())
             .await
             .unwrap();
 
@@ -674,9 +341,15 @@ mod tests {
         let backend = InMemoryBackend::<TestMessage>::default();
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend, tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system = ILM::new(
+            backend,
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         message_system
             .is_running
@@ -702,10 +375,16 @@ mod tests {
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend, tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY)
+        let message_system = ILM::new(
+            backend,
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY, test_queues())
             .await
             .unwrap();
 
@@ -744,9 +423,15 @@ mod tests {
         let backend = InMemoryBackend::<TestMessage>::default();
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend.clone(), tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system = ILM::new(
+            backend.clone(),
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Try to send to non-existent peer
         let message = TestMessage {
@@ -776,10 +461,16 @@ mod tests {
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend.clone(), tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY)
+        let message_system = ILM::new(
+            backend.clone(),
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY, test_queues())
             .await
             .unwrap();
 
@@ -819,9 +510,15 @@ mod tests {
         let backend = InMemoryBackend::<TestMessage>::default();
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend.clone(), tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system = ILM::new(
+            backend.clone(),
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Send a message
         let message = TestMessage {
@@ -852,9 +549,15 @@ mod tests {
         let backend = InMemoryBackend::<TestMessage>::default();
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend.clone(), tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system = ILM::new(
+            backend.clone(),
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         let message = TestMessage {
             source_id: 1,
@@ -892,12 +595,24 @@ mod tests {
         let (tx1, mut rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system1 = ILM::new(backend1, tx1, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let message_system2 = ILM::new(backend2, tx2, network2.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system1 = ILM::new(
+            backend1,
+            tx1,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let message_system2 = ILM::new(
+            backend2,
+            tx2,
+            network2.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Peer 1 sends to Peer 2
         let message1 = TestMessage {
@@ -955,12 +670,24 @@ mod tests {
         let (tx1, mut rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system1 = ILM::new(backend1, tx1, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let message_system2 = ILM::new(backend2, tx2, network2.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system1 = ILM::new(
+            backend1,
+            tx1,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let message_system2 = ILM::new(
+            backend2,
+            tx2,
+            network2.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         const NUM_MESSAGES: u8 = 255;
 
@@ -1066,9 +793,15 @@ mod tests {
         let backend = InMemoryBackend::<TestMessage>::default();
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend.clone(), tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system = ILM::new(
+            backend.clone(),
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // First, shut down the system
         message_system
@@ -1100,10 +833,16 @@ mod tests {
         let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system1 = ILM::new(backend1, tx1, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY)
+        let message_system1 = ILM::new(
+            backend1,
+            tx1,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY, test_queues())
             .await
             .unwrap();
 
@@ -1129,9 +868,15 @@ mod tests {
         let backend = InMemoryBackend::<TestMessage>::default();
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend.clone(), tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system = ILM::new(
+            backend.clone(),
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Drop local delivery
         {
@@ -1168,10 +913,16 @@ mod tests {
         let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system1 = ILM::new(backend1, tx1, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY)
+        let message_system1 = ILM::new(
+            backend1,
+            tx1,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY, test_queues())
             .await
             .unwrap();
 
@@ -1256,6 +1007,20 @@ mod tests {
             ) -> Result<Vec<TestMessage>, BackendError<TestMessage>> {
                 Ok(Vec::new())
             }
+            async fn get_queued(
+                &self,
+                _: crate::QueueKind,
+            ) -> Result<Vec<crate::Queued<TestMessage>>, BackendError<TestMessage>> {
+                Err(BackendError::StorageError("Simulated failure".into()))
+            }
+            async fn commit_inbound(
+                &self,
+                _: usize,
+                _: &[usize],
+                _: &[(&str, Vec<u8>)],
+            ) -> Result<(), BackendError<TestMessage>> {
+                Err(BackendError::StorageError("Simulated failure".into()))
+            }
 
             async fn store_value(
                 &self,
@@ -1276,9 +1041,15 @@ mod tests {
         let network = InMemoryNetwork::<TestMessage>::new().add_peer(1).await;
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(FailingBackend, tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system = ILM::new(
+            FailingBackend,
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         let message = TestMessage {
             source_id: 1,
@@ -1303,9 +1074,15 @@ mod tests {
         let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system1 = ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system1 = ILM::new(
+            backend1.clone(),
+            tx1,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Send messages before peer 2 connects
         for i in 0..3 {
@@ -1324,7 +1101,7 @@ mod tests {
 
         // Now create peer 2's message system - this should trigger the peer polling mechanism
         let network2 = network.add_peer(2).await;
-        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY)
+        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY, test_queues())
             .await
             .unwrap();
 
@@ -1350,10 +1127,16 @@ mod tests {
         let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system1 = ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY)
+        let message_system1 = ILM::new(
+            backend1.clone(),
+            tx1,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let _message_system2 = ILM::new(backend2, tx2, network2, IlmOptions::LEGACY, test_queues())
             .await
             .unwrap();
 
@@ -1392,9 +1175,15 @@ mod tests {
         let backend = InMemoryBackend::<TestMessage>::default();
         let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-        let message_system = ILM::new(backend.clone(), tx, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system = ILM::new(
+            backend.clone(),
+            tx,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Send a message to a non-existent peer (will never be delivered)
         let message = TestMessage {
@@ -1425,14 +1214,24 @@ mod tests {
             let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
             let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-            let message_system1 =
-                ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
-            let _message_system2 =
-                ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
+            let message_system1 = ILM::new(
+                backend1.clone(),
+                tx1,
+                network.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
+            let _message_system2 = ILM::new(
+                backend2.clone(),
+                tx2,
+                network2.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
 
             // Send messages with IDs 0,1,2
             for i in 0..3 {
@@ -1457,14 +1256,24 @@ mod tests {
             let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
             let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-            let message_system1 =
-                ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
-            let _message_system2 =
-                ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
+            let message_system1 = ILM::new(
+                backend1.clone(),
+                tx1,
+                network.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
+            let _message_system2 = ILM::new(
+                backend2.clone(),
+                tx2,
+                network2.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
 
             // Send new message - should use ID 3
             let message = TestMessage {
@@ -1493,14 +1302,24 @@ mod tests {
             let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
             let (tx2, _rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-            let message_system1 =
-                ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
-            let _message_system2 =
-                ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
+            let message_system1 = ILM::new(
+                backend1.clone(),
+                tx1,
+                network.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
+            let _message_system2 = ILM::new(
+                backend2.clone(),
+                tx2,
+                network2.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
 
             let message = TestMessage {
                 source_id: 1,
@@ -1516,14 +1335,24 @@ mod tests {
             let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
             let (tx2, _rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-            let _message_system1 =
-                ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
-            let _message_system2 =
-                ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
+            let _message_system1 = ILM::new(
+                backend1.clone(),
+                tx1,
+                network.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
+            let _message_system2 = ILM::new(
+                backend2.clone(),
+                tx2,
+                network2.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
 
             // Check pending messages
             let pending = backend1.get_pending_outbound().await.unwrap();
@@ -1545,14 +1374,24 @@ mod tests {
             let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
             let (tx2, _rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-            let message_system1 =
-                ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
-            let _message_system2 =
-                ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
+            let message_system1 = ILM::new(
+                backend1.clone(),
+                tx1,
+                network.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
+            let _message_system2 = ILM::new(
+                backend2.clone(),
+                tx2,
+                network2.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
 
             // Send multiple messages
             for i in 0..5 {
@@ -1570,14 +1409,24 @@ mod tests {
             let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
             let (tx2, mut rx2) = citadel_io::tokio::sync::mpsc::unbounded_channel();
 
-            let _message_system1 =
-                ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
-            let _message_system2 =
-                ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
+            let _message_system1 = ILM::new(
+                backend1.clone(),
+                tx1,
+                network.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
+            let _message_system2 = ILM::new(
+                backend2.clone(),
+                tx2,
+                network2.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
 
             log::warn!(target: "ism", "Message system 1 backend outbound: {:?}", backend1.get_pending_outbound().await.unwrap());
             log::warn!(target: "ism", "Message system 2 backend outbound: {:?}", backend2.get_pending_outbound().await.unwrap());
@@ -1612,10 +1461,15 @@ mod tests {
         // First session - send messages to multiple peers
         {
             let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
-            let message_system1 =
-                ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
+            let message_system1 = ILM::new(
+                backend1.clone(),
+                tx1,
+                network.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
 
             // Send messages to both peer 2 and 3
             for peer_id in [2, 3] {
@@ -1632,10 +1486,15 @@ mod tests {
         // Second session - verify state for both peers
         {
             let (tx1, _rx1) = citadel_io::tokio::sync::mpsc::unbounded_channel();
-            let _message_system1 =
-                ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
+            let _message_system1 = ILM::new(
+                backend1.clone(),
+                tx1,
+                network.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
 
             let pending = backend1.get_pending_outbound().await.unwrap();
             let pending_peers: HashSet<_> =
@@ -1668,9 +1527,15 @@ mod tests {
         let backend1 = InMemoryBackend::<TestMessage>::default();
         let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
 
-        let message_system1 = ILM::new(backend1.clone(), tx1, network1.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system1 = ILM::new(
+            backend1.clone(),
+            tx1,
+            network1.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Send first message - this will be marked as sent
         let msg1 = TestMessage {
@@ -1729,9 +1594,15 @@ mod tests {
         let backend2 = InMemoryBackend::<TestMessage>::default();
         let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
 
-        let message_system1 = ILM::new(backend1.clone(), tx1, network1.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system1 = ILM::new(
+            backend1.clone(),
+            tx1,
+            network1.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Send first message while peer 2 "exists" in network but has no ILM
         let msg1 = TestMessage {
@@ -1747,10 +1618,15 @@ mod tests {
 
         // Now peer 2's ILM comes online - message is already queued in network
         let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
-        let _message_system2 =
-            ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-                .await
-                .unwrap();
+        let _message_system2 = ILM::new(
+            backend2.clone(),
+            tx2,
+            network2.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Wait for message delivery
         match tokio::time::timeout(Duration::from_secs(5), rx2.recv()).await {
@@ -1804,12 +1680,24 @@ mod tests {
         let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
 
-        let message_system1 = ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let message_system2 = ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system1 = ILM::new(
+            backend1.clone(),
+            tx1,
+            network.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let message_system2 = ILM::new(
+            backend2.clone(),
+            tx2,
+            network2.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Step 1: Alice sends a message to Bob successfully
         let msg0 = TestMessage {
@@ -1866,10 +1754,15 @@ mod tests {
         // Step 4: Bob reconnects (new network entry, new ILM, same backend)
         let network2_new = network.add_peer(2).await;
         let (tx2_new, mut rx2_new) = tokio::sync::mpsc::unbounded_channel();
-        let _message_system2_new =
-            ILM::new(backend2.clone(), tx2_new, network2_new, IlmOptions::LEGACY)
-                .await
-                .unwrap();
+        let _message_system2_new = ILM::new(
+            backend2.clone(),
+            tx2_new,
+            network2_new,
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Step 5: Verify the 3 queued messages are delivered
         for i in 1..=3 {
@@ -1910,9 +1803,15 @@ mod tests {
         let backend2 = InMemoryBackend::<TestMessage>::default();
         let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
 
-        let message_system1 = ILM::new(backend1.clone(), tx1, network1.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let message_system1 = ILM::new(
+            backend1.clone(),
+            tx1,
+            network1.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Send first message
         let msg1 = TestMessage {
@@ -1940,10 +1839,15 @@ mod tests {
 
         // Now peer 2's ILM comes online - but the message was already lost!
         let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
-        let _message_system2 =
-            ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-                .await
-                .unwrap();
+        let _message_system2 = ILM::new(
+            backend2.clone(),
+            tx2,
+            network2.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // With the resync mechanism:
         // 1. Peer 2 sends a Poll to peer 1 with last_received_from_peer=None
@@ -2032,12 +1936,24 @@ mod tests {
         let (tx1, mut _rx1) = tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
 
-        let ilm1 = ILM::new(backend1.clone(), tx1, network1.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let _ilm2 = ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let ilm1 = ILM::new(
+            backend1.clone(),
+            tx1,
+            network1.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let _ilm2 = ILM::new(
+            backend2.clone(),
+            tx2,
+            network2.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         sleep(Duration::from_millis(300)).await;
 
@@ -2160,12 +2076,24 @@ mod tests {
         let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
 
-        let ilm1 = ILM::new(backend1.clone(), tx1, network1.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let ilm2 = ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let ilm1 = ILM::new(
+            backend1.clone(),
+            tx1,
+            network1.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let ilm2 = ILM::new(
+            backend2.clone(),
+            tx2,
+            network2.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
 
         // Wait for initialization
         sleep(Duration::from_millis(300)).await;
@@ -2305,14 +2233,24 @@ mod tests {
             let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
             let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
 
-            let message_system1 =
-                ILM::new(backend1.clone(), tx1, network.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
-            let _message_system2 =
-                ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-                    .await
-                    .unwrap();
+            let message_system1 = ILM::new(
+                backend1.clone(),
+                tx1,
+                network.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
+            let _message_system2 = ILM::new(
+                backend2.clone(),
+                tx2,
+                network2.clone(),
+                IlmOptions::LEGACY,
+                test_queues(),
+            )
+            .await
+            .unwrap();
 
             // Send a message from peer 1 to peer 2
             let msg = TestMessage {
@@ -2375,6 +2313,7 @@ mod tests {
                 tx1,
                 network_new.clone(),
                 IlmOptions::LEGACY,
+                test_queues(),
             )
             .await
             .unwrap();
@@ -2383,6 +2322,7 @@ mod tests {
                 tx2,
                 network2_new.clone(),
                 IlmOptions::LEGACY,
+                test_queues(),
             )
             .await
             .unwrap();
@@ -2439,12 +2379,24 @@ mod tests {
         let (tx1, mut _rx1) = tokio::sync::mpsc::unbounded_channel();
         let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
 
-        let ilm1 = ILM::new(backend1.clone(), tx1, network1.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
-        let _ilm2 = ILM::new(backend2.clone(), tx2, network2.clone(), IlmOptions::LEGACY)
-            .await
-            .unwrap();
+        let ilm1 = ILM::new(
+            backend1.clone(),
+            tx1,
+            network1.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
+        let _ilm2 = ILM::new(
+            backend2.clone(),
+            tx2,
+            network2.clone(),
+            IlmOptions::LEGACY,
+            test_queues(),
+        )
+        .await
+        .unwrap();
         let mut stranded = Vec::new();
         for i in 0..120u64 {
             let idle = Duration::from_millis(190 + (i % 21)); // 190..210ms, 1ms steps across the tick

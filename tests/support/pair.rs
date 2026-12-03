@@ -1,6 +1,7 @@
 //! Two ILMs on one recorded wire, negotiated before the test begins.
 
 use super::{eventually, Kind, Recorder, Sent};
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::{Backend, IlmOptions, ILM};
 use std::time::Duration;
@@ -26,7 +27,7 @@ pub async fn pair(alice: IlmOptions, bob: IlmOptions) -> (Peer, Peer) {
         let wire = Recorder::new(network.add_peer(id).await);
         let backend = InMemoryBackend::<TestMessage>::new();
         let (tx, inbox) = citadel_io::tokio::sync::mpsc::unbounded_channel();
-        let ilm = ILM::new(backend.clone(), tx, wire.clone(), options)
+        let ilm = ILM::new(backend.clone(), tx, wire.clone(), options, test_queues())
             .await
             .expect("construct ILM");
         peers.push(Peer {

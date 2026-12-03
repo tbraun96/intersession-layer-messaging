@@ -12,6 +12,7 @@
 //! that matters (both peers' messages reach the application) rather than the
 //! mechanism, and it is the first test this crate has.
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::{Backend, MessageMetadata, ILM};
@@ -50,7 +51,7 @@ async fn messages_from_different_peers_sharing_an_id_are_both_delivered() {
     let (tx, mut rx) = citadel_io::tokio::sync::mpsc::unbounded_channel::<TestMessage>();
     let network = InMemoryNetwork::<TestMessage>::new().add_peer(LOCAL).await;
 
-    let _ilm = ILM::new(backend, tx, network, IlmOptions::LEGACY)
+    let _ilm = ILM::new(backend, tx, network, IlmOptions::LEGACY, test_queues())
         .await
         .expect("construct ILM");
 

@@ -14,6 +14,7 @@
 //! These measure ROUND TRIPS, not keys: the in-memory backend counts one
 //! operation per call whether it writes one map or five.
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::{MessageMetadata, Payload, ILM};
@@ -33,7 +34,7 @@ async fn started(backend: InMemoryBackend<TestMessage>) -> (Ilm, InMemoryNetwork
     let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel::<TestMessage>();
     let network = InMemoryNetwork::<TestMessage>::new().add_peer(LOCAL).await;
     let inbox = network.clone();
-    let ilm = ILM::new(backend, tx, network, IlmOptions::LEGACY)
+    let ilm = ILM::new(backend, tx, network, IlmOptions::LEGACY, test_queues())
         .await
         .expect("ILM");
     // Let startup's own writes settle, so later counts are the message's.
