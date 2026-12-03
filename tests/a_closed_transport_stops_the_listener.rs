@@ -29,6 +29,7 @@
 //! runtime is multi-threaded, so the spin burns another worker and starves no
 //! timer. Only counting the polls actually observes the defect.
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::ILM;
@@ -42,9 +43,15 @@ async fn a_closed_transport_does_not_spin_the_listener() {
     let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel::<TestMessage>();
     let network = InMemoryNetwork::<TestMessage>::new().add_peer(LOCAL).await;
 
-    let ilm = ILM::new(backend, tx, network.clone(), IlmOptions::LEGACY)
-        .await
-        .expect("construct ILM");
+    let ilm = ILM::new(
+        backend,
+        tx,
+        network.clone(),
+        IlmOptions::LEGACY,
+        test_queues(),
+    )
+    .await
+    .expect("construct ILM");
 
     // Close the transport the way production does. Dropping a handle is NOT
     // enough -- the senders live in a shared map every clone keeps alive, which

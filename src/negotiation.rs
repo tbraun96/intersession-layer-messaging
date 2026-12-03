@@ -58,6 +58,11 @@ impl<M: MessageMetadata> Negotiation<M> {
         }
     }
 
+    /// What this node advertises.
+    pub(crate) fn local(&self) -> PeerCapabilities {
+        self.local
+    }
+
     pub(crate) fn shared(&self, peer: &M::PeerId) -> PeerCapabilities {
         self.peers
             .get(peer)

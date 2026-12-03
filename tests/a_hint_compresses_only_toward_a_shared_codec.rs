@@ -5,6 +5,7 @@
 
 mod support;
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::{
     Codec, CodecSet, CompressionHint, CompressionPlan, DynamicCompression, FrameExtensions,
@@ -40,12 +41,19 @@ async fn only_a_hinted_message_is_compressed_and_an_unhinted_one_is_the_legacy_f
         alice_tx,
         alice_wire.clone(),
         EVERYTHING,
+        test_queues(),
     )
     .await
     .expect("alice");
-    let _bob = ILM::new(InMemoryBackend::new(), bob_tx, bob_wire.clone(), EVERYTHING)
-        .await
-        .expect("bob");
+    let _bob = ILM::new(
+        InMemoryBackend::new(),
+        bob_tx,
+        bob_wire.clone(),
+        EVERYTHING,
+        test_queues(),
+    )
+    .await
+    .expect("bob");
     assert!(eventually(Duration::from_secs(2), || alice_wire.heard_advertisement()).await);
 
     alice.send_to(BOB, json(0)).await.expect("unhinted");
@@ -95,6 +103,7 @@ async fn a_peer_with_a_subset_of_codecs_is_offered_only_that_subset() {
         alice_tx,
         alice_wire.clone(),
         EVERYTHING,
+        test_queues(),
     )
     .await
     .expect("alice");
@@ -103,9 +112,15 @@ async fn a_peer_with_a_subset_of_codecs_is_offered_only_that_subset() {
         dynamic_compression: DynamicCompression::Deflate,
         internal_http: false,
     };
-    let _bob = ILM::new(InMemoryBackend::new(), bob_tx, bob_wire, deflate_only)
-        .await
-        .expect("bob");
+    let _bob = ILM::new(
+        InMemoryBackend::new(),
+        bob_tx,
+        bob_wire,
+        deflate_only,
+        test_queues(),
+    )
+    .await
+    .expect("bob");
     assert!(eventually(Duration::from_secs(2), || alice_wire.heard_advertisement()).await);
 
     alice
@@ -147,6 +162,7 @@ async fn a_peer_without_brotli_is_offered_zstd_and_a_large_frame_arrives_whole()
         alice_tx,
         alice_wire.clone(),
         EVERYTHING,
+        test_queues(),
     )
     .await
     .expect("alice");
@@ -155,9 +171,15 @@ async fn a_peer_without_brotli_is_offered_zstd_and_a_large_frame_arrives_whole()
         dynamic_compression: DynamicCompression::Zstd,
         internal_http: false,
     };
-    let _bob = ILM::new(InMemoryBackend::new(), bob_tx, bob_wire, zstd_only)
-        .await
-        .expect("bob");
+    let _bob = ILM::new(
+        InMemoryBackend::new(),
+        bob_tx,
+        bob_wire,
+        zstd_only,
+        test_queues(),
+    )
+    .await
+    .expect("bob");
     assert!(eventually(Duration::from_secs(2), || alice_wire.heard_advertisement()).await);
 
     let large = json(3).repeat(20);

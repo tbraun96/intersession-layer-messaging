@@ -12,94 +12,15 @@
 //! damage: an ACK tells the sender it may stop retransmitting, so an ACK for a
 //! message that was never stored is the exact moment the content is lost.
 
-use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
+use intersession_layer_messaging::testing::test_queues;
+use intersession_layer_messaging::testing::{Fault, FlakyBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
-use intersession_layer_messaging::{
-    Backend, BackendError, MessageMetadata, Payload, UnderlyingSessionTransport, ILM,
-};
 use intersession_layer_messaging::{InboundFrame, OutboundFrame};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use intersession_layer_messaging::{MessageMetadata, Payload, UnderlyingSessionTransport, ILM};
 use std::time::Duration;
 
 const LOCAL: usize = 0;
 const ALICE: usize = 1;
-
-/// Delegates everything, and fails `store_inbound` while armed.
-#[derive(Clone)]
-struct FlakyStore {
-    inner: InMemoryBackend<TestMessage>,
-    fail_inbound: Arc<AtomicBool>,
-}
-
-impl FlakyStore {
-    fn new() -> Self {
-        Self {
-            inner: InMemoryBackend::new(),
-            fail_inbound: Arc::new(AtomicBool::new(false)),
-        }
-    }
-    fn arm(&self) {
-        self.fail_inbound.store(true, Ordering::SeqCst);
-    }
-    fn disarm(&self) {
-        self.fail_inbound.store(false, Ordering::SeqCst);
-    }
-}
-
-#[async_trait::async_trait]
-impl Backend<TestMessage> for FlakyStore {
-    async fn store_outbound(&self, message: TestMessage) -> Result<(), BackendError<TestMessage>> {
-        self.inner.store_outbound(message).await
-    }
-    async fn store_inbound(&self, message: TestMessage) -> Result<(), BackendError<TestMessage>> {
-        if self.fail_inbound.load(Ordering::SeqCst) {
-            return Err(BackendError::StorageError("injected".to_string()));
-        }
-        self.inner.store_inbound(message).await
-    }
-    async fn clear_message_inbound(
-        &self,
-        peer_id: usize,
-        message_id: usize,
-    ) -> Result<(), BackendError<TestMessage>> {
-        self.inner.clear_message_inbound(peer_id, message_id).await
-    }
-    async fn clear_message_outbound(
-        &self,
-        peer_id: usize,
-        message_id: usize,
-    ) -> Result<(), BackendError<TestMessage>> {
-        self.inner.clear_message_outbound(peer_id, message_id).await
-    }
-    async fn store_values_batched(
-        &self,
-        entries: &[(&str, Vec<u8>)],
-    ) -> Result<(), BackendError<TestMessage>> {
-        self.inner.store_values_batched(entries).await
-    }
-    async fn clear_messages_outbound(
-        &self,
-        peer_id: usize,
-        message_ids: &[usize],
-    ) -> Result<(), BackendError<TestMessage>> {
-        self.inner
-            .clear_messages_outbound(peer_id, message_ids)
-            .await
-    }
-    async fn get_pending_outbound(&self) -> Result<Vec<TestMessage>, BackendError<TestMessage>> {
-        self.inner.get_pending_outbound().await
-    }
-    async fn get_pending_inbound(&self) -> Result<Vec<TestMessage>, BackendError<TestMessage>> {
-        self.inner.get_pending_inbound().await
-    }
-    async fn store_value(&self, key: &str, value: &[u8]) -> Result<(), BackendError<TestMessage>> {
-        self.inner.store_value(key, value).await
-    }
-    async fn load_value(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError<TestMessage>> {
-        self.inner.load_value(key).await
-    }
-}
 
 /// Waits for an ACK addressed to Alice, ignoring the polls that also flow.
 async fn next_ack(alice: &InMemoryNetwork<TestMessage>, within: Duration) -> Option<usize> {
@@ -122,7 +43,7 @@ async fn next_ack(alice: &InMemoryNetwork<TestMessage>, within: Duration) -> Opt
 
 #[citadel_io::tokio::test]
 async fn a_message_whose_store_failed_is_never_acknowledged() {
-    let backend = FlakyStore::new();
+    let backend = FlakyBackend::new();
     let message = TestMessage::construct_from_parts(ALICE, LOCAL, 0, b"must not be lost".to_vec());
 
     let network = InMemoryNetwork::<TestMessage>::new();
@@ -130,12 +51,18 @@ async fn a_message_whose_store_failed_is_never_acknowledged() {
     let local = network.add_peer(LOCAL).await;
 
     let (tx, mut rx) = citadel_io::tokio::sync::mpsc::unbounded_channel::<TestMessage>();
-    let _ilm = ILM::new(backend.clone(), tx, local, IlmOptions::LEGACY)
-        .await
-        .expect("construct ILM");
+    let _ilm = ILM::new(
+        backend.clone(),
+        tx,
+        local,
+        IlmOptions::LEGACY,
+        test_queues(),
+    )
+    .await
+    .expect("construct ILM");
 
     // Alice's delivery arrives while our storage is failing.
-    backend.arm();
+    backend.arm(Fault::StoreInbound);
     alice
         .send_message(OutboundFrame::legacy(Payload::Message(message.clone())))
         .await
@@ -158,7 +85,7 @@ async fn a_message_whose_store_failed_is_never_acknowledged() {
     );
 
     // Storage recovers and Alice retransmits, as she will while un-acked.
-    backend.disarm();
+    backend.disarm(Fault::StoreInbound);
     alice
         .send_message(OutboundFrame::legacy(Payload::Message(message)))
         .await

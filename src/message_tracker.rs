@@ -3,13 +3,6 @@ use dashmap::DashMap;
 use num::One;
 use std::sync::Arc;
 
-/// How many skipped ids ONE gap may contribute to the late-delivery set.
-///
-/// `get_next_id` numbers densely, so a real gap is small. A large one means a
-/// defect or a hostile id. Deliberately well below `MAX_MAP_SIZE` so that no
-/// single gap can evict most of the set it shares with every other peer.
-const MAX_RECORDED_GAP: usize = 256;
-
 pub struct MessageTracker<M: MessageMetadata, B: Backend<M>> {
     pub last_acked: DashMap<M::PeerId, M::MessageId>,
     pub last_sent: DashMap<M::PeerId, M::MessageId>,
@@ -26,7 +19,7 @@ pub struct MessageTracker<M: MessageMetadata, B: Backend<M>> {
     /// Bounded for that reason. It was insert-only: one entry per delivered
     /// message for the life of the process, which in a long-lived browser tab is
     /// every message ever received. Timestamped so `drop_lru_if_full` can evict
-    /// the oldest, exactly as it does for `received_messages` and `skipped`.
+    /// the oldest, exactly as it does for `received_messages`.
     pub has_delivered: DashMap<(M::PeerId, M::MessageId), u64>,
     /// Tracks the highest message ID received FROM each peer (for resync)
     pub last_received_from: DashMap<M::PeerId, M::MessageId>,
@@ -41,32 +34,14 @@ pub struct MessageTracker<M: MessageMetadata, B: Backend<M>> {
     ///
     /// This is the id it is safe to acknowledge up to.
     pub last_delivered: DashMap<M::PeerId, M::MessageId>,
-    /// Ids the frontier was advanced PAST without ever delivering them.
-    ///
-    /// `held_too_long` breaks a permanent hold by delivering out of order, and
-    /// that advances the frontier over the gap beneath it. The comment at that
-    /// site calls it "a real loss", and it was: when the missing id finally
-    /// arrived, `safe_to_ack` said it was already delivered, so it was re-ACKed
-    /// and cleared and the application never saw it.
-    ///
-    /// It only has to be lost if it never comes. Recording what was skipped
-    /// turns "permanently discarded" into "delivered late, out of order", which
-    /// is the same order guarantee the gap-patience delivery already broke.
-    ///
-    /// In memory only, deliberately. The scenario this exists for is a stall
-    /// that clears within the process; across a restart the durable frontier
-    /// governs and a late arrival is discarded exactly as before -- no worse
-    /// than today, and persisting it would put unbounded per-peer state on the
-    /// durable path for a case that cannot be distinguished from a stale
-    /// duplicate.
-    ///
-    /// Bounded two ways, because the entry for an id that never arrives is
-    /// otherwise never removed -- and in the usual case it never does arrive,
-    /// since the cumulative ACK for the out-of-order id already retired it at
-    /// the sender. `MAX_RECORDED_GAP` caps what one gap may add;
-    /// `drop_lru_if_full` caps the whole set at `MAX_MAP_SIZE`, evicting the
-    /// oldest, which is why the value is the receipt timestamp.
-    pub skipped: DashMap<(M::PeerId, M::MessageId), u64>,
+    /// Peers whose send window is closed to one until they acknowledge
+    /// something new. In memory: a restart opens it from `last_acked`, as before.
+    pub probing: DashMap<M::PeerId, ()>,
+    /// Per peer, the highest id this node expired from its outbound queue
+    /// without an acknowledgement. Outstanding until `last_acked` reaches it.
+    pub expired_through: DashMap<M::PeerId, M::MessageId>,
+    /// Serialises the read-modify-write of `last_delivered` around a commit.
+    pub(crate) commit_lock: citadel_io::tokio::sync::Mutex<()>,
     pub backend: Arc<B>,
 }
 
@@ -82,7 +57,9 @@ where
             next_unique_id: Default::default(),
             received_messages: Default::default(),
             has_delivered: Default::default(),
-            skipped: Default::default(),
+            probing: Default::default(),
+            expired_through: Default::default(),
+            commit_lock: Default::default(),
             last_received_from: Default::default(),
             last_delivered: Default::default(),
             backend,
@@ -97,6 +74,7 @@ where
             "received_messages",
             "last_received_from",
             "last_delivered",
+            "expired_through",
         ];
         let results = tracker.backend.load_values_batched(&keys).await?;
 
@@ -134,6 +112,12 @@ where
         if let Some(Some(last_delivered_bytes)) = results.get(5) {
             if let Ok(map) = bincode2::deserialize(last_delivered_bytes) {
                 tracker.last_delivered = map;
+            }
+        }
+
+        if let Some(Some(expired_bytes)) = results.get(6) {
+            if let Ok(map) = bincode2::deserialize(expired_bytes) {
+                tracker.expired_through = map;
             }
         }
 
@@ -284,6 +268,7 @@ where
             return Ok(());
         }
         self.last_acked.insert(peer_id, msg_id);
+        self.probing.remove(&peer_id);
         self.backend
             .store_value(
                 "last_acked",
@@ -331,9 +316,9 @@ where
     /// rejected source/destination -- left a number that the receiver would
     /// wait for and never see. Ids are consumed in order, so the next real
     /// message arrives as `n+1` with `n` missing: the receiver holds it behind
-    /// a gap for GAP_PATIENCE_SECS before giving up and delivering out of
-    /// order. One refused send therefore costs twenty seconds of stalled
-    /// delivery for that peer.
+    /// the gap, and delivery is strictly ordered, so it would wait until the
+    /// missing id expired at the sender. One refused send would stall that
+    /// peer for a whole outbound TTL.
     ///
     /// Only the id at the head of the counter can be returned. If something
     /// else minted in between, `next_unique_id` has already moved past it and
@@ -414,37 +399,6 @@ where
         }
     }
 
-    /// Whether a held message has been waiting longer than the gap beneath it
-    /// can reasonably take to arrive.
-    ///
-    /// A permanent hold is a worse failure than an out-of-order delivery, and
-    /// nothing else can break one: the sender retransmits its head and, after
-    /// `MAX_CONSECUTIVE_BLOCKS`, clears its state and starts the same queue
-    /// again -- so if the missing id genuinely cannot be produced, both sides
-    /// wait for ever.
-    ///
-    /// `get_next_id` numbers messages densely per peer, so this should never
-    /// fire for a stream built with `send_to`. It exists because
-    /// `send_raw_message` is public and takes whatever id it is given, and
-    /// because a future defect that opens a gap should cost a warning and a
-    /// delay rather than a conversation that never moves again.
-    ///
-    /// Uses the receipt timestamp `mark_received` already records, so nothing
-    /// new has to be tracked.
-    pub fn held_too_long(
-        &self,
-        peer_id: &M::PeerId,
-        msg_id: &M::MessageId,
-        patience_secs: u64,
-    ) -> bool {
-        match self.received_messages.get(&(*peer_id, *msg_id)) {
-            Some(received_at) => {
-                platform_timestamp_secs().saturating_sub(*received_at) >= patience_secs
-            }
-            None => false,
-        }
-    }
-
     /// Whether acknowledging this id would claim anything not yet delivered.
     ///
     /// The duplicate-ACK paths need this as much as the delivery path does: a
@@ -455,74 +409,6 @@ where
             Some(frontier) => *msg_id <= *frontier,
             None => false,
         }
-    }
-
-    /// Remember every id the frontier is about to skip over.
-    ///
-    /// Call BEFORE the out-of-order delivery advances the frontier, so the
-    /// current frontier still marks the bottom of the gap.
-    ///
-    /// Bounded, and the bound TRUNCATES rather than refuses: the first
-    /// `MAX_RECORDED_GAP` ids of the gap are recorded and any beyond that are
-    /// not, so they stay permanently lost exactly as they were before this
-    /// mechanism existed. Truncating beats refusing -- recording nothing for a
-    /// wide gap would throw away the recoverable head of it too -- but the
-    /// ceiling is real and the warning below names what it costs.
-    pub fn record_skipped_gap(&self, peer_id: &M::PeerId, delivering: &M::MessageId) {
-        let Some(frontier) = self.last_delivered.get(peer_id).map(|f| *f) else {
-            return;
-        };
-
-        let now = platform_timestamp_secs();
-        let mut id = frontier + M::MessageId::one();
-        let mut recorded: usize = 0;
-        while id < *delivering {
-            if recorded >= MAX_RECORDED_GAP {
-                log::warn!(target: "ism", "[ILM-INBOUND] Gap beneath {delivering:?} from peer {peer_id:?} is wider than {MAX_RECORDED_GAP}; recorded the first {recorded} id(s), the rest CANNOT be delivered late and are lost");
-                break;
-            }
-            self.skipped.insert((*peer_id, id), now);
-            recorded += 1;
-            id = id + M::MessageId::one();
-        }
-
-        if recorded > 0 {
-            log::warn!(target: "ism", "[ILM-INBOUND] Skipped {recorded} id(s) beneath {delivering:?} from peer {peer_id:?}; they will be delivered late if they arrive");
-            self.drop_lru_if_full();
-        }
-    }
-
-    /// Whether this id was skipped by a gap-patience delivery and never seen.
-    pub fn was_skipped(&self, peer_id: &M::PeerId, msg_id: &M::MessageId) -> bool {
-        self.skipped.contains_key(&(*peer_id, *msg_id))
-    }
-
-    /// Forget a skipped id, once it has arrived and been delivered late.
-    pub fn clear_skipped(&self, peer_id: &M::PeerId, msg_id: &M::MessageId) {
-        self.skipped.remove(&(*peer_id, *msg_id));
-    }
-
-    /// Record that everything up to and including `msg_id` has been delivered.
-    pub async fn mark_delivered(
-        &self,
-        peer_id: M::PeerId,
-        msg_id: M::MessageId,
-    ) -> Result<(), BackendError<M>> {
-        let stale = self
-            .last_delivered
-            .get(&peer_id)
-            .map(|current| msg_id <= *current)
-            .unwrap_or(false);
-        if stale {
-            return Ok(());
-        }
-        self.last_delivered.insert(peer_id, msg_id);
-        self.backend
-            .store_value(
-                "last_delivered",
-                &bincode2::serialize(&self.last_delivered).unwrap(),
-            )
-            .await
     }
 
     /// Have we already accepted this message, without recording anything?
@@ -537,7 +423,7 @@ where
     }
 
     /// Record that a message arrived: the receipt (which is both the dedup
-    /// record and the gap-patience clock) and the per-peer high-water mark, in
+    /// record) and the per-peer high-water mark, in
     /// ONE store round trip.
     ///
     /// These were two calls, `mark_received` then `update_last_received_from`,
@@ -627,19 +513,11 @@ where
         while self.received_messages.len() > MAX_MAP_SIZE {
             // NOT simply the oldest.
             //
-            // The value is the receipt time, and `held_too_long` reads it as
-            // the gap-patience clock. The oldest entry is therefore the message
-            // that has been waiting longest behind a gap -- the very one whose
-            // clock is about to fire. Evicting it made `held_too_long` answer
-            // false (absent -> false), the sender's retransmission re-inserted
-            // it with a FRESH timestamp, and the clock started over. With the
-            // map at its ceiling, which is what sustained load means, the gap
-            // never broke at all.
-            //
-            // So prefer an entry whose message has already been delivered: its
-            // timestamp is dead weight. `safe_to_ack` is the durable frontier
-            // check -- at or below it means delivered -- and it reads a
-            // different map, so iterating this one stays safe.
+            // Prefer an entry whose message has already been delivered. A
+            // receipt for a message still HELD behind a gap is what stops its
+            // retransmissions being stored again; a delivered one is covered
+            // by the durable frontier (`safe_to_ack`), which reads a different
+            // map, so iterating this one stays safe.
             let delivered_victim = self
                 .received_messages
                 .iter()
@@ -650,11 +528,9 @@ where
             let victim = match delivered_victim {
                 Some(key) => key,
                 None => {
-                    // Every entry is still holding a clock. Memory must stay
-                    // bounded, so the oldest goes -- but this is the one case
-                    // where an eviction can extend a gap, and it should not
-                    // pass in silence.
-                    log::warn!(target: "ism", "received_messages is at its ceiling and NOTHING in it has been delivered; evicting a held message, whose gap-patience clock will restart if it is retransmitted");
+                    // Every entry is still held. Memory must stay bounded, so
+                    // the oldest goes -- and that should not pass in silence.
+                    log::warn!(target: "ism", "received_messages is at its ceiling and NOTHING in it has been delivered; evicting the receipt of a held message, so its retransmission will be stored again");
                     match self
                         .received_messages
                         .iter()
@@ -681,22 +557,6 @@ where
             match oldest {
                 Some(key) => {
                     let _ = self.has_delivered.remove(&key);
-                }
-                None => break,
-            }
-        }
-        // `skipped` needs this more than `received_messages` does: an id that
-        // never arrives is never cleared by delivery, and the usual outcome of
-        // a gap-patience skip is that it never arrives.
-        while self.skipped.len() > MAX_MAP_SIZE {
-            let oldest = self
-                .skipped
-                .iter()
-                .min_by_key(|v| *v.value())
-                .map(|v| *v.key());
-            match oldest {
-                Some(key) => {
-                    let _ = self.skipped.remove(&key);
                 }
                 None => break,
             }
@@ -846,7 +706,7 @@ mod bounded_maps_tests {
     /// `has_delivered` was insert-only: one entry per message, for the life of
     /// the process. In a browser tab that stays open for a working day that is
     /// every message ever received, in a set nothing removed from — while its
-    /// two siblings in this struct, `received_messages` and `skipped`, are both
+    /// sibling in this struct, `received_messages`, is
     /// capped by `drop_lru_if_full`.
     ///
     /// Evicting is safe because the set is a fast path, not the authority: the
@@ -967,6 +827,20 @@ mod init_reads_what_it_needs {
         ) -> Result<(), BackendError<TestMessage>> {
             Ok(())
         }
+        async fn get_queued(
+            &self,
+            _: crate::QueueKind,
+        ) -> Result<Vec<crate::Queued<TestMessage>>, BackendError<TestMessage>> {
+            Ok(Vec::new())
+        }
+        async fn commit_inbound(
+            &self,
+            _: usize,
+            _: &[usize],
+            _: &[(&str, Vec<u8>)],
+        ) -> Result<(), BackendError<TestMessage>> {
+            Ok(())
+        }
         async fn store_value(&self, _: &str, _: &[u8]) -> Result<(), BackendError<TestMessage>> {
             Ok(())
         }
@@ -1018,6 +892,20 @@ mod init_reads_what_it_needs {
             &self,
             _: usize,
             _: &[usize],
+        ) -> Result<(), BackendError<TestMessage>> {
+            Ok(())
+        }
+        async fn get_queued(
+            &self,
+            _: crate::QueueKind,
+        ) -> Result<Vec<crate::Queued<TestMessage>>, BackendError<TestMessage>> {
+            Ok(Vec::new())
+        }
+        async fn commit_inbound(
+            &self,
+            _: usize,
+            _: &[usize],
+            _: &[(&str, Vec<u8>)],
         ) -> Result<(), BackendError<TestMessage>> {
             Ok(())
         }

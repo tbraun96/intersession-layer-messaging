@@ -11,6 +11,7 @@
 //! Only a retransmission can deliver anything at all.
 
 use async_trait::async_trait;
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::{InboundFrame, OutboundFrame};
@@ -82,6 +83,7 @@ async fn every_message_arrives_when_its_first_transmission_is_lost() {
         alice_tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");
@@ -90,6 +92,7 @@ async fn every_message_arrives_when_its_first_transmission_is_lost() {
         bob_tx,
         bob_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Bob");

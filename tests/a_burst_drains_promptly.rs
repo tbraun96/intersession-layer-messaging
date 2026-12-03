@@ -11,6 +11,7 @@
 //! This measures it, on an in-memory network whose one-way cost is a channel
 //! send. Whatever it reports is a floor: the protocol's own overhead with the
 //! network taken out of the picture.
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::{MessageMetadata, ILM};
@@ -41,6 +42,7 @@ async fn a_burst_of_ninety_six_drains_in_round_trips_not_poll_intervals() {
         alice_tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");
@@ -49,6 +51,7 @@ async fn a_burst_of_ninety_six_drains_in_round_trips_not_poll_intervals() {
         bob_tx,
         bob_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Bob");

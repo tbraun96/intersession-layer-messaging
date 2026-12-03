@@ -17,6 +17,7 @@
 //! measured, and it is a thing real networks do.
 
 use async_trait::async_trait;
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::{InboundFrame, OutboundFrame};
@@ -103,6 +104,7 @@ async fn a_burst_still_drains_when_most_acks_are_lost() {
         alice_tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");
@@ -111,6 +113,7 @@ async fn a_burst_still_drains_when_most_acks_are_lost() {
         bob_tx,
         bob_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Bob");
