@@ -18,6 +18,7 @@
 //! one burst, no interference. If a burst does not drain here, the defect is in
 //! the protocol rather than in the network it was measured on.
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::{MessageMetadata, ILM};
@@ -42,6 +43,7 @@ async fn every_message_in_a_burst_reaches_the_peer() {
         alice_tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");
@@ -50,6 +52,7 @@ async fn every_message_in_a_burst_reaches_the_peer() {
         bob_tx,
         bob_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Bob");

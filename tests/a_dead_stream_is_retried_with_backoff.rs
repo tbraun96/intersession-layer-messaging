@@ -7,6 +7,7 @@
 
 mod support;
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::{IlmOptions, ILM};
 use std::time::Duration;
@@ -31,6 +32,7 @@ async fn a_dead_stream_is_retried_with_growing_gaps_and_reported_once() {
         tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");

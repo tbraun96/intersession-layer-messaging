@@ -12,6 +12,7 @@
 //! consecutive `info!` lines by eye, and the only line that fires once per
 //! stuck link -- the one a reader actually finds -- carried neither number.
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::ILM;
@@ -61,6 +62,7 @@ async fn the_blocked_warning_names_the_queue_depth() {
         alice_tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");

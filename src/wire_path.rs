@@ -74,7 +74,7 @@ where
         }
     }
 
-    async fn send_ack(
+    pub(crate) async fn send_ack(
         &self,
         peer: M::PeerId,
         message_id: M::MessageId,
@@ -113,6 +113,9 @@ where
         if let Some(acked) = frame.piggybacked_ack {
             self.handle_ack(sender, frame.payload.destination_id(), acked)
                 .await;
+        }
+        if let Some(through) = frame.expired_through {
+            self.apply_peer_skip(sender, through).await;
         }
     }
 }

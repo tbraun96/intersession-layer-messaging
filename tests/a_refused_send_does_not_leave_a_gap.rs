@@ -16,6 +16,7 @@
 //! minted". That is true only of `send_raw_message`'s own body; its only real
 //! caller mints first.
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::ILM;
@@ -30,7 +31,7 @@ async fn a_refused_send_leaves_the_counter_alone() {
     let backend = InMemoryBackend::<TestMessage>::new();
     let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel::<TestMessage>();
     let network = InMemoryNetwork::<TestMessage>::new().add_peer(LOCAL).await;
-    let ilm = ILM::new(backend, tx, network, IlmOptions::LEGACY)
+    let ilm = ILM::new(backend, tx, network, IlmOptions::LEGACY, test_queues())
         .await
         .expect("ILM");
 
@@ -73,7 +74,7 @@ async fn a_successful_send_still_consumes_its_id() {
     let backend = InMemoryBackend::<TestMessage>::new();
     let (tx, _rx) = citadel_io::tokio::sync::mpsc::unbounded_channel::<TestMessage>();
     let network = InMemoryNetwork::<TestMessage>::new().add_peer(LOCAL).await;
-    let ilm = ILM::new(backend, tx, network, IlmOptions::LEGACY)
+    let ilm = ILM::new(backend, tx, network, IlmOptions::LEGACY, test_queues())
         .await
         .expect("ILM");
 

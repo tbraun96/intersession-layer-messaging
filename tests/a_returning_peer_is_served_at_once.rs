@@ -4,6 +4,7 @@
 //! back, what was queued for it must go out promptly, not after the remainder
 //! of a gap that was sized for a peer that was gone.
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::{IlmOptions, ILM};
 use std::time::Duration;
@@ -23,6 +24,7 @@ async fn a_peer_that_returns_receives_what_was_queued_promptly() {
         alice_tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");
@@ -38,6 +40,7 @@ async fn a_peer_that_returns_receives_what_was_queued_promptly() {
         bob_tx,
         bob_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Bob");

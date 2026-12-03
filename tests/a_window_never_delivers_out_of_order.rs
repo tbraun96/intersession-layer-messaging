@@ -22,6 +22,7 @@
 //! shape both hazards need.
 
 use async_trait::async_trait;
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::{InboundFrame, OutboundFrame};
@@ -102,6 +103,7 @@ async fn a_gap_is_held_rather_than_delivered_past_or_acknowledged_away() {
         alice_tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");
@@ -110,6 +112,7 @@ async fn a_gap_is_held_rather_than_delivered_past_or_acknowledged_away() {
         bob_tx,
         bob_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Bob");
@@ -160,6 +163,7 @@ async fn nothing_behind_the_gap_is_delivered_before_it_fills() {
         alice_tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");
@@ -168,6 +172,7 @@ async fn nothing_behind_the_gap_is_delivered_before_it_fills() {
         bob_tx,
         bob_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Bob");

@@ -7,6 +7,7 @@
 
 mod support;
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::{
     Backend, CodecSet, CompressionHint, DynamicCompression, FrameExtensions, IlmOptions,
@@ -58,6 +59,7 @@ async fn a_legacy_peer_is_never_sent_an_extension_in_either_direction() {
         alice_tx,
         alice_wire.clone(),
         EVERYTHING,
+        test_queues(),
     )
     .await
     .expect("alice");
@@ -66,6 +68,7 @@ async fn a_legacy_peer_is_never_sent_an_extension_in_either_direction() {
         bob_tx,
         bob_wire.clone(),
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("bob");
@@ -111,6 +114,7 @@ async fn a_peer_that_stops_advertising_is_legacy_again_at_once() {
         alice_tx,
         alice_wire.clone(),
         EVERYTHING,
+        test_queues(),
     )
     .await
     .expect("alice");

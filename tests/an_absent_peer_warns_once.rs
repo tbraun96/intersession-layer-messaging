@@ -8,6 +8,7 @@
 
 mod support;
 
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::{IlmOptions, ILM};
 use std::time::Duration;
@@ -28,6 +29,7 @@ async fn an_absent_peer_is_announced_once_however_long_it_stays_away() {
         tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");

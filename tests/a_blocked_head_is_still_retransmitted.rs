@@ -29,6 +29,7 @@
 //! thing that would notice if the gate went away and left the reset behind.
 
 use async_trait::async_trait;
+use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::IlmOptions;
 use intersession_layer_messaging::{InboundFrame, OutboundFrame};
@@ -125,6 +126,7 @@ async fn the_head_is_resent_while_the_window_keeps_sending() {
         alice_tx,
         alice_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Alice");
@@ -133,6 +135,7 @@ async fn the_head_is_resent_while_the_window_keeps_sending() {
         bob_tx,
         bob_wire,
         IlmOptions::LEGACY,
+        test_queues(),
     )
     .await
     .expect("construct Bob");
