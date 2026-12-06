@@ -21,6 +21,11 @@ impl MessageMetadata for TestMessage {
     type MessageId = usize;
     type Contents = Vec<u8>;
 
+    /// Each id is its own account here; a test about devices brings its own message type.
+    fn same_account(a: &Self::PeerId, b: &Self::PeerId) -> bool {
+        a == b
+    }
+
     fn source_id(&self) -> Self::PeerId {
         self.source_id
     }
@@ -258,6 +263,13 @@ mod tests {
 
         message_system
             .send_raw_message(message.clone())
+            .await
+            .unwrap();
+        // Peer 2 is not on this network, so mark it sent as the wire would: an
+        // ACK clears only what went out (sent_through.rs).
+        message_system
+            .tracker_for_tests()
+            .mark_sent(2, 1)
             .await
             .unwrap();
 

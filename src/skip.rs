@@ -1,10 +1,13 @@
-//! Telling a peer that messages it is waiting for will never come.
+//! Telling a peer that ids it is waiting for will never carry a message.
 //!
-//! Delivery is strictly ordered, so when an outbound TTL drops a prefix of a
-//! peer's queue the receiver would hold everything sent after it for ever. The
-//! sender says so on a Poll (`FrameExtensions::AdvertiseAndSkip`); the
-//! receiver moves its delivery frontier past the expired ids and acknowledges
-//! the new frontier, which is how the sender learns the notice arrived.
+//! Delivery is strictly ordered, so a receiver waits on every id below the one
+//! it holds. Ids can be vacated: unsent rows renumbered past a frontier leave
+//! the ids between it and the first of them unused (renumber.rs), and an older
+//! build expired rows with an outbound TTL. No message is dropped by this; it
+//! closes the gap. The sender says so on a Poll
+//! (`FrameExtensions::AdvertiseAndSkip`); the receiver moves its delivery
+//! frontier past the vacant ids and acknowledges the new frontier, which is how
+//! the sender learns the notice arrived.
 //!
 //! On the wire the notice rides where legacy peers do not look (the connector
 //! appends it to the capability trailer, which they read only the start of),
@@ -54,7 +57,8 @@ where
         .await
     }
 
-    /// `peer` expired everything it had for us at or below `through`: drop
+    /// `peer` will send nothing for us at or below `through` (vacated, or an
+    /// older build's expiry): drop
     /// what we hold of it, move the frontier past it, and acknowledge.
     pub(crate) async fn apply_peer_skip(&self, peer: M::PeerId, through: M::MessageId) {
         let held: Vec<M::MessageId> = match self.backend.get_pending_inbound().await {
@@ -73,7 +77,7 @@ where
             Ok(advanced) => {
                 self.tracker.forget_receipts(peer, &held);
                 if advanced {
-                    log::warn!(target: "ism", "[ILM-SKIP] peer {peer} expired everything through msg_id={through}; moved past it, dropping {} held", held.len());
+                    log::warn!(target: "ism", "[ILM-SKIP] peer {peer} vacated everything through msg_id={through}; moved past it, dropping {} held", held.len());
                 }
             }
             Err(e) => {

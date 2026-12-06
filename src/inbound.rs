@@ -5,7 +5,7 @@
 //! cumulative, so delivering 5 while 4 is missing would also tell the sender
 //! that 4 is done, and the application above (revfs, chat) applies messages in
 //! the order it receives them. A gap is filled by the sender's retransmission,
-//! or closed by the sender's expiry notice (`skip.rs`) -- never by guessing.
+//! or closed by the sender's vacancy notice (`skip.rs`) -- never by guessing.
 
 use crate::local_delivery::LocalDelivery;
 use crate::{platform_timestamp_secs, Backend, MessageMetadata, UnderlyingSessionTransport, ILM};

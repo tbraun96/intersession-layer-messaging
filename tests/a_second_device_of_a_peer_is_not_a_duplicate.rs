@@ -50,6 +50,10 @@ impl MessageMetadata for Message {
     type MessageId = u64;
     type Contents = Vec<u8>;
 
+    fn same_account(a: &Address, b: &Address) -> bool {
+        a.cid == b.cid
+    }
+
     fn source_id(&self) -> Address {
         self.source
     }

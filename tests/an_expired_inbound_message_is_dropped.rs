@@ -7,7 +7,7 @@
 
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::{
-    Backend, Expired, IlmOptions, MessageMetadata, Payload, QueueLimits, Queues, ILM,
+    Backend, IlmOptions, MessageMetadata, Payload, QueueLimits, Queues, ILM,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +26,8 @@ async fn start(
     InMemoryNetwork<TestMessage>,
     Inbox,
 ) {
-    let (report, _) = citadel_io::tokio::sync::mpsc::unbounded_channel::<Expired<TestMessage>>();
+    let (report, _) =
+        citadel_io::tokio::sync::mpsc::unbounded_channel::<(usize, Vec<TestMessage>)>();
     let network = InMemoryNetwork::<TestMessage>::new();
     let peer = network.add_peer(PEER).await;
     let local = network.add_peer(LOCAL).await;
@@ -34,7 +35,7 @@ async fn start(
     let (tx, rx) = citadel_io::tokio::sync::mpsc::unbounded_channel();
     let queues = Queues {
         limits,
-        on_expired: Arc::new(report),
+        on_acknowledged: Arc::new(report),
     };
     let ilm = ILM::new(backend.clone(), tx, local, IlmOptions::LEGACY, queues)
         .await
@@ -69,7 +70,7 @@ async fn settle() {
 
 #[citadel_io::tokio::test]
 async fn an_expired_held_row_is_dropped_and_its_retransmission_accepted() {
-    let limits = QueueLimits::new(1024, 4096, HOUR, Duration::from_millis(400)).expect("limits");
+    let limits = QueueLimits::new(1024, 4096, Duration::from_millis(400)).expect("limits");
     let (_ilm, backend, peer, mut inbox) = start(limits).await;
 
     send(&peer, 1).await;
@@ -100,7 +101,7 @@ async fn an_expired_held_row_is_dropped_and_its_retransmission_accepted() {
 
 #[citadel_io::tokio::test]
 async fn a_full_inbound_queue_refuses_all_but_the_next_deliverable() {
-    let limits = QueueLimits::new(2, 2, HOUR, HOUR).expect("limits");
+    let limits = QueueLimits::new(2, 2, HOUR).expect("limits");
     let (_ilm, backend, peer, mut inbox) = start(limits).await;
 
     send(&peer, 1).await;

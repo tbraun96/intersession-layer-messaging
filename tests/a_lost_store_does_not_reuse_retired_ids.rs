@@ -39,6 +39,10 @@ impl MessageMetadata for SeededMessage {
     type MessageId = usize;
     type Contents = Vec<u8>;
 
+    fn same_account(a: &Self::PeerId, b: &Self::PeerId) -> bool {
+        a == b
+    }
+
     fn source_id(&self) -> Self::PeerId {
         self.source_id
     }

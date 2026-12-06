@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+mod acknowledged;
 mod backend;
 pub mod capabilities;
 pub mod compression;
@@ -30,11 +31,13 @@ pub mod local_delivery;
 mod negotiation;
 pub mod options;
 pub mod queues;
+mod renumber;
+mod sent_through;
 mod skip;
 mod wire_path;
 
 pub use backend::{Backend, QueueKind, Queued};
-pub use queues::{Expired, ExpiryReport, QueueLimitKind, QueueLimits, QueueLimitsError, Queues};
+pub use queues::{AckReport, QueueLimitKind, QueueLimits, QueueLimitsError, Queues};
 
 pub use capabilities::PeerCapabilities;
 pub use compression::{Codec, CodecSet, CompressionError, CompressionHint, DynamicCompression};
@@ -197,7 +200,17 @@ pub trait MessageMetadata: Debug + Send + Sync + 'static {
         + Sync
         + 'static;
 
-    type Contents: Send + Sync + 'static;
+    type Contents: Clone + Send + Sync + 'static;
+
+    /// Whether `a` and `b` are the same account, so that a message queued for
+    /// one may be delivered through the other.
+    ///
+    /// A peer id may name one device of an account, each device with its own
+    /// numbering; a row queued for a device that is no longer linked would
+    /// otherwise wait for it for ever while the account is reachable through
+    /// another (renumber.rs). No default: an id type that is the account answers
+    /// `a == b`, and only the implementation knows which it is.
+    fn same_account(a: &Self::PeerId, b: &Self::PeerId) -> bool;
 
     fn source_id(&self) -> Self::PeerId;
     fn destination_id(&self) -> Self::PeerId;
@@ -423,7 +436,7 @@ where
     /// waiting to ride on the next frame to it.
     negotiation: Arc<Negotiation<M>>,
     limits: QueueLimits,
-    on_expired: Arc<dyn ExpiryReport<M>>,
+    on_acknowledged: Arc<dyn AckReport<M>>,
     /// Rows in the inbound queue: set from each full read, counted up per
     /// stored arrival in between, so the total cap costs no extra read.
     inbound_queued: Arc<AtomicUsize>,
@@ -494,7 +507,7 @@ where
             inbound_may_have_work: Arc::new(AtomicBool::new(true)),
             negotiation: Arc::new(Negotiation::new(&options)),
             limits: queues.limits,
-            on_expired: queues.on_expired,
+            on_acknowledged: queues.on_acknowledged,
             inbound_queued: Arc::new(AtomicUsize::new(0)),
         };
 
@@ -521,7 +534,7 @@ where
             owns_background_task: false,
             negotiation: self.negotiation.clone(),
             limits: self.limits,
-            on_expired: self.on_expired.clone(),
+            on_acknowledged: self.on_acknowledged.clone(),
             inbound_queued: self.inbound_queued.clone(),
         }
     }
@@ -810,6 +823,22 @@ where
         futures::stream::iter(grouped_messages).for_each_concurrent(None, |(peer_id, messages)|  {
             async move {
                 if !connected_peers.contains(&peer_id) {
+                    // Delivery targets the account. A linked device of it takes
+                    // what was queued for one that is not. Taking the first one
+                    // listed is a routing choice, not "the" device.
+                    if let Some(linked) = connected_peers
+                        .iter()
+                        .find(|p| **p != peer_id && M::same_account(&peer_id, p))
+                    {
+                        let split = sent_through::split_acknowledged(
+                            messages,
+                            self.tracker.last_acked.get(&peer_id).map(|v| *v),
+                            self.tracker.sent_through_of(&peer_id),
+                        );
+                        self.report_acknowledged(peer_id, split.covered).await;
+                        self.move_to_device(peer_id, split.rest, *linked).await;
+                        return;
+                    }
                     // Announced on the transition only: this cycle repeats
                     // five times a second for as long as the peer stays away.
                     if self.backoff.found_unreachable(peer_id) {
@@ -830,20 +859,24 @@ where
                 // Sort messages by MessageId
                 let messages = messages.into_iter().sorted_by_key(|r| r.message_id()).unique_by(|r| r.message_id()).collect::<Vec<_>>();
 
-                // Never send below the acknowledged frontier. A row there is one
-                // whose clear failed or whose ACK came implicitly from a Poll;
-                // the peer has it, so it is cleared, not retransmitted.
+                // Never send below the acknowledged frontier. A row there that
+                // was sent is one whose clear failed or whose ACK came
+                // implicitly from a Poll: the peer has it, so it is reported and
+                // cleared, not retransmitted. One there that was never sent was
+                // overtaken by a frontier this node did not number: renumbered
+                // past it and sent, never cleared (sent_through.rs).
                 let acked = self.tracker.last_acked.get(&peer_id).map(|v| *v);
-                let (covered, messages): (Vec<M>, Vec<M>) = messages
-                    .into_iter()
-                    .partition(|m| acked.is_some_and(|a| m.message_id() <= a));
-                if !covered.is_empty() {
-                    let ids: Vec<M::MessageId> = covered.iter().map(|m| m.message_id()).collect();
-                    log::debug!(target: "ism", "[ILM-OUTBOUND] CID {local_cid} -> peer {peer_id}: clearing {} already-acknowledged row(s)", ids.len());
-                    if let Err(e) = self.backend.clear_messages_outbound(peer_id, &ids).await {
-                        log::error!(target: "ism", "Failed to clear acknowledged messages {ids:?}: {e:?}");
+                let split = sent_through::split_acknowledged(messages, acked, self.tracker.sent_through_of(&peer_id));
+                self.report_acknowledged(peer_id, split.covered).await;
+                if let (true, Some(acked)) = (split.overtaken, acked) {
+                    self.renumber_overtaken(peer_id, split.rest, acked).await;
+                    // The next cycle sends them, after the vacancy notice.
+                    if self.poll_outbound_tx.send(()).is_err() {
+                        log::warn!(target: "ism", "Failed to send poll signal for outbound messages");
                     }
+                    return;
                 }
+                let messages = split.rest;
 
                 // One message at a time per peer, and STOP at the first that
                 // cannot go. That is what keeps the wire ordered.
@@ -940,7 +973,7 @@ where
                         // or it holds this message behind the hole.
                         if !head_accounted && budget == window && self.tracker.outstanding_skip(&peer_id).is_some() {
                             if let Err(e) = self.send_poll(peer_id).await {
-                                log::debug!(target: "ism", "[ILM-SKIP] could not send the expiry notice to peer {peer_id}: {e:?}");
+                                log::debug!(target: "ism", "[ILM-SKIP] could not send the vacancy notice to peer {peer_id}: {e:?}");
                             }
                         }
                         log::info!(target: "ism", "[ILM-SEND] CID {local_cid} -> peer {peer_id}: SENDING msg_id={message_id}");
@@ -1036,7 +1069,7 @@ where
                             // an expiry it never heard about: repeat it.
                             if self.tracker.outstanding_skip(&peer_id).is_some() {
                                 if let Err(e) = self.send_poll(peer_id).await {
-                                    log::debug!(target: "ism", "[ILM-SKIP] could not repeat the expiry notice to peer {peer_id}: {e:?}");
+                                    log::debug!(target: "ism", "[ILM-SKIP] could not repeat the vacancy notice to peer {peer_id}: {e:?}");
                                 }
                             }
                             if let Err(e) = self.send_data(msg).await {
@@ -1291,27 +1324,27 @@ where
         // ten seconds) trips BLOCKED-RECOVERY, which wipes the
         // peer's ack/sent state and closes the send window back to
         // one. Per stale row.
-        let covered: Vec<M::MessageId> = match self.backend.get_pending_outbound().await {
-            Ok(pending) => pending
-                .iter()
-                .filter(|m| m.destination_id() == from_id && m.message_id() <= message_id)
-                .map(|m| m.message_id())
-                .collect(),
-            Err(e) => {
-                log::error!(target: "ism", "Failed to read outbound while clearing ACKed messages: {e:?}");
-                vec![message_id]
+        // Only rows that were SENT: one the ACK covers without having been
+        // sent is renumbered by the outbound cycle, never cleared
+        // (sent_through.rs).
+        match self.backend.get_pending_outbound().await {
+            Ok(pending) => {
+                let to_peer: Vec<M> = pending
+                    .into_iter()
+                    .filter(|m| m.destination_id() == from_id)
+                    .collect();
+                let split = sent_through::split_acknowledged(
+                    to_peer,
+                    Some(message_id),
+                    self.tracker.sent_through_of(&from_id),
+                );
+                self.report_acknowledged(from_id, split.covered).await;
             }
-        };
-        // One operation, not one per id. A cumulative ACK covers
-        // the whole window it retires, and clearing them
-        // individually cost a full queue read+write EACH on a
-        // blob-backed store.
-        if let Err(e) = self
-            .backend
-            .clear_messages_outbound(from_id, &covered)
-            .await
-        {
-            log::error!(target: "ism", "Failed to clear ACKed messages {covered:?}: {e:?}");
+            Err(e) => {
+                // Left queued: at or below the frontier, the outbound cycle
+                // finds them covered and reports them then.
+                log::error!(target: "ism", "Failed to read outbound while clearing ACKed messages: {e:?}");
+            }
         }
 
         // Poll any pending outbound messages

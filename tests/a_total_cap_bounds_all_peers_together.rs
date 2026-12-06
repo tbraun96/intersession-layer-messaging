@@ -5,7 +5,7 @@
 
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
 use intersession_layer_messaging::{
-    Expired, IlmOptions, NetworkError, QueueLimitKind, QueueLimits, Queues, ILM,
+    IlmOptions, NetworkError, QueueLimitKind, QueueLimits, Queues, ILM,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,11 +23,11 @@ fn kind_of(result: Result<(), NetworkError<TestMessage>>) -> Option<QueueLimitKi
 
 #[citadel_io::tokio::test]
 async fn sends_are_refused_at_the_per_peer_and_the_total_cap() {
-    let (expired, _reports) =
-        citadel_io::tokio::sync::mpsc::unbounded_channel::<Expired<TestMessage>>();
+    let (acknowledged, _reports) =
+        citadel_io::tokio::sync::mpsc::unbounded_channel::<(usize, Vec<TestMessage>)>();
     let queues = Queues {
-        limits: QueueLimits::new(3, 4, HOUR, HOUR).expect("limits"),
-        on_expired: Arc::new(expired),
+        limits: QueueLimits::new(3, 4, HOUR).expect("limits"),
+        on_acknowledged: Arc::new(acknowledged),
     };
     let backend = InMemoryBackend::<TestMessage>::new();
     // No peer is on the network, so nothing ever drains.

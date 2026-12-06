@@ -1,7 +1,7 @@
 //! The in-memory backend the tests run against, and their queue limits.
 
 use crate::backend::{QueueKind, Queued};
-use crate::queues::{Expired, ExpiryReport, QueueLimits, Queues};
+use crate::queues::{AckReport, QueueLimits, Queues};
 use crate::{platform_timestamp_millis, Backend, BackendError, MessageMetadata};
 use async_trait::async_trait;
 use citadel_io::tokio::sync::RwLock;
@@ -13,32 +13,29 @@ use std::time::Duration;
 /// The limits a test gets unless it is about the limits.
 ///
 /// Per peer 1024, the production cap before it became configuration, so the
-/// backpressure tests pin the same number; total four peers' worth; TTLs an
-/// hour, so nothing expires unless a test asks for a short one.
-pub const TEST_LIMITS: QueueLimits = match QueueLimits::new(
-    1024,
-    4096,
-    Duration::from_secs(3600),
-    Duration::from_secs(3600),
-) {
+/// backpressure tests pin the same number; total four peers' worth; the inbound
+/// TTL an hour, so nothing expires unless a test asks for a short one.
+pub const TEST_LIMITS: QueueLimits = match QueueLimits::new(1024, 4096, Duration::from_secs(3600)) {
     Ok(limits) => limits,
     Err(_) => panic!("TEST_LIMITS must be valid"),
 };
 
-/// Logs every expiry. A test about expiry passes its own sink instead.
-struct LogExpiry;
+/// Logs every acknowledgement. A test about them passes its own sink instead.
+struct LogAcks;
 
-impl<M: MessageMetadata> ExpiryReport<M> for LogExpiry {
-    fn expired(&self, expired: Expired<M>) {
-        log::warn!(target: "ism", "[TEST] expired: {:?}", expired.message);
+#[async_trait]
+impl<M: MessageMetadata> AckReport<M> for LogAcks {
+    async fn acknowledged(&self, peer: M::PeerId, messages: &[M]) -> Result<(), String> {
+        log::debug!(target: "ism", "[TEST] peer {peer} acknowledged {} message(s)", messages.len());
+        Ok(())
     }
 }
 
-/// `TEST_LIMITS` with expiries logged.
+/// `TEST_LIMITS` with acknowledgements logged.
 pub fn test_queues<M: MessageMetadata>() -> Queues<M> {
     Queues {
         limits: TEST_LIMITS,
-        on_expired: Arc::new(LogExpiry),
+        on_acknowledged: Arc::new(LogAcks),
     }
 }
 
