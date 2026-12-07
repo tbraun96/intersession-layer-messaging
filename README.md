@@ -2,7 +2,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/intersession-layer-messaging.svg)](https://crates.io/crates/intersession-layer-messaging)
 [![Documentation](https://docs.rs/intersession-layer-messaging/badge.svg)](https://docs.rs/intersession-layer-messaging)
-[![Validate PR](https://github.com/tbraun96/intersession-layer-messaging/actions/workflows/validate.yml/badge.svg)](https://github.com/tbraun96/intersession-layer-messaging/actions/workflows/validate.yml)
+[![Validate PR](https://github.com/Avarok-Cybersecurity/intersession-layer-messaging/actions/workflows/validate.yml/badge.svg)](https://github.com/Avarok-Cybersecurity/intersession-layer-messaging/actions/workflows/validate.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 ## 📋 Table of Contents
