@@ -49,6 +49,37 @@ where
         self.backend.store_value("sent_through", &bytes).await
     }
 
+    /// Records, durably, that `id` is about to leave for `peer`: BEFORE it is
+    /// handed to the transport. Recorded after, a frame could reach the peer
+    /// while no store said it was sent -- a crash in between, or a replacement
+    /// instance on the same store -- and the peer's ACK for it would read as
+    /// another numbering's frontier: renumbered, and delivered twice. Recorded
+    /// before, a frame that never left is one the head retransmission sends.
+    pub(crate) async fn record_sending(
+        &self,
+        peer: M::PeerId,
+        id: M::MessageId,
+    ) -> Result<(), BackendError<M>> {
+        self.raise_sent_through(peer, id);
+        let bytes = bincode2::serialize(&self.sent_through)
+            .map_err(|e| BackendError::StorageError(format!("serialising sent_through: {e}")))?;
+        self.backend.store_value("sent_through", &bytes).await
+    }
+
+    /// Takes in what another instance on the same store recorded sending, before
+    /// an ACK above what this one sent is read as another numbering's.
+    pub(crate) async fn refresh_sent_through(&self) -> Result<(), BackendError<M>> {
+        let Some(bytes) = self.backend.load_value("sent_through").await? else {
+            return Ok(());
+        };
+        let stored: dashmap::DashMap<M::PeerId, M::MessageId> = bincode2::deserialize(&bytes)
+            .map_err(|e| BackendError::StorageError(format!("reading sent_through: {e}")))?;
+        for entry in stored.iter() {
+            self.raise_sent_through(*entry.key(), *entry.value());
+        }
+        Ok(())
+    }
+
     pub(crate) fn raise_sent_through(&self, peer: M::PeerId, id: M::MessageId) {
         let mut entry = self.sent_through.entry(peer).or_insert(id);
         if *entry < id {
@@ -174,5 +205,40 @@ mod tests {
         let split = split_acknowledged(rows(&[1, 2]), None, Some(2));
         assert!(split.covered.is_empty());
         assert!(!split.overtaken);
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod shared_store_tests {
+    use crate::message_tracker::MessageTracker;
+    use crate::testing::{InMemoryBackend, TestMessage};
+    use std::sync::Arc;
+
+    const PEER: usize = 2;
+
+    /// Another instance on the same store recorded sending id 3 after this one loaded: an ACK
+    /// of 3 is about this stream once this one takes that in, not another numbering's.
+    #[citadel_io::tokio::test]
+    async fn what_another_instance_recorded_sending_is_taken_in() {
+        let store = Arc::new(InMemoryBackend::<TestMessage>::new());
+        let this = MessageTracker::new(store.clone()).await.expect("this");
+        let other = MessageTracker::new(store).await.expect("other");
+        other.record_sending(PEER, 3).await.expect("recorded");
+        assert_eq!(this.sent_through_of(&PEER), None, "precondition");
+        this.refresh_sent_through().await.expect("read");
+        assert_eq!(this.sent_through_of(&PEER), Some(3));
+    }
+
+    #[citadel_io::tokio::test]
+    async fn what_is_about_to_leave_is_in_the_store_before_it_leaves() {
+        let store = Arc::new(InMemoryBackend::<TestMessage>::new());
+        MessageTracker::new(store.clone())
+            .await
+            .expect("first")
+            .record_sending(PEER, 0)
+            .await
+            .expect("recorded");
+        let replacement = MessageTracker::new(store).await.expect("replacement");
+        assert_eq!(replacement.sent_through_of(&PEER), Some(0));
     }
 }

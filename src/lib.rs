@@ -878,7 +878,15 @@ where
                 // overtaken by a frontier this node did not number: renumbered
                 // past it and sent, never cleared (sent_through.rs).
                 let acked = self.tracker.last_acked.get(&peer_id).map(|v| *v);
-                let split = sent_through::split_acknowledged(messages, acked, self.tracker.sent_through_of(&peer_id));
+                let mut split = sent_through::split_acknowledged(messages, acked, self.tracker.sent_through_of(&peer_id));
+                if split.overtaken {
+                    // Another instance on this store may have sent them.
+                    if let Err(e) = self.tracker.refresh_sent_through().await {
+                        log::error!(target: "ism", "[ILM-RENUMBER] could not read what was sent to peer {peer_id}: {e:?}");
+                    }
+                    let rows = split.covered.into_iter().chain(split.rest).collect();
+                    split = sent_through::split_acknowledged(rows, acked, self.tracker.sent_through_of(&peer_id));
+                }
                 self.report_acknowledged(peer_id, split.covered).await;
                 if let (true, Some(acked)) = (split.overtaken, acked) {
                     self.renumber_overtaken(peer_id, split.rest, acked).await;
@@ -987,6 +995,10 @@ where
                             if let Err(e) = self.send_poll(peer_id).await {
                                 log::debug!(target: "ism", "[ILM-SKIP] could not send the vacancy notice to peer {peer_id}: {e:?}");
                             }
+                        }
+                        if let Err(e) = self.tracker.record_sending(peer_id, message_id).await {
+                            log::error!(target: "ism", "[ILM-SEND] could not record msg_id={message_id} as sending to peer {peer_id}; not sent: {e:?}");
+                            break 'peer;
                         }
                         log::info!(target: "ism", "[ILM-SEND] CID {local_cid} -> peer {peer_id}: SENDING msg_id={message_id}");
                         if let Err(e) = self.send_data(msg).await {

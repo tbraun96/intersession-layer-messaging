@@ -53,12 +53,14 @@ where
 
     /// Sends `contents` to every device of `account`, and a copy to this node's account's other
     /// devices. Refused as a whole, with nothing queued, when any copy is refused (a cap).
+    /// `hint` says what the contents are, so a copy may be compressed (`send_to_with_hint`).
     /// Accepted with no copy queued when the account's roster is not known yet: its devices
     /// receive it as they appear (`JoinPolicy`).
     pub async fn send_to_account(
         &self,
         account: M::AccountId,
         contents: impl Into<M::Contents>,
+        hint: Option<crate::CompressionHint>,
     ) -> Result<(), NetworkError<M>> {
         let contents: M::Contents = contents.into();
         let local = self.network.local_id();
@@ -81,7 +83,7 @@ where
             .collect();
         let mut queued = Vec::new();
         for device in devices {
-            match self.enqueue(device, contents.clone(), None).await {
+            match self.enqueue(device, contents.clone(), hint).await {
                 Ok(id) => {
                     next.joined(serial, device, id);
                     queued.push((device, id));

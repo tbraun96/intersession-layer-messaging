@@ -68,6 +68,40 @@ pub async fn drain(inbox: &mut Inbox, within: Duration) -> Vec<u8> {
     got
 }
 
+/// The first `n` messages handed to an application within `within`, as the bytes sent, then
+/// anything more that arrives within `QUIET_AFTER` (a duplicate).
+pub async fn receive(inbox: &mut Inbox, n: usize, within: Duration) -> Vec<u8> {
+    let mut got = Vec::new();
+    let deadline = citadel_io::tokio::time::Instant::now() + within;
+    while got.len() < n {
+        match citadel_io::tokio::time::timeout_at(deadline, inbox.recv()).await {
+            Ok(Some(m)) => got.extend_from_slice(&m.contents),
+            _ => return got,
+        }
+    }
+    got.extend(drain(inbox, QUIET_AFTER).await);
+    got
+}
+
+/// How long a test listens for something that should not come.
+pub const QUIET_AFTER: Duration = Duration::from_millis(750);
+
+/// Waits up to `within` for `n` deliveries to be reported, and returns all reported.
+pub async fn delivered_n(reports: &mut Reports, n: usize, within: Duration) -> Vec<(u64, u8)> {
+    let mut got = Vec::new();
+    let deadline = citadel_io::tokio::time::Instant::now() + within;
+    while got.len() < n {
+        match citadel_io::tokio::time::timeout_at(deadline, reports.recv()).await {
+            Ok(Some((account, messages))) => messages
+                .iter()
+                .for_each(|m| got.extend(m.contents.iter().map(|b| (account, *b)))),
+            _ => break,
+        }
+    }
+    got.sort_unstable();
+    got
+}
+
 /// The bytes of every message reported delivered so far, and to which account.
 pub fn delivered(reports: &mut Reports) -> Vec<(u64, u8)> {
     let mut got = Vec::new();
