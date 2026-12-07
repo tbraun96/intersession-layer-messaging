@@ -6,6 +6,7 @@
 
 #![allow(dead_code)]
 
+pub mod accounts;
 pub mod pair;
 
 use async_trait::async_trait;

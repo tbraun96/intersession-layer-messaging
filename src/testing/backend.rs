@@ -1,7 +1,7 @@
 //! The in-memory backend the tests run against, and their queue limits.
 
 use crate::backend::{QueueKind, Queued};
-use crate::queues::{AckReport, QueueLimits, Queues};
+use crate::queues::QueueLimits;
 use crate::{platform_timestamp_millis, Backend, BackendError, MessageMetadata};
 use async_trait::async_trait;
 use citadel_io::tokio::sync::RwLock;
@@ -19,25 +19,6 @@ pub const TEST_LIMITS: QueueLimits = match QueueLimits::new(1024, 4096, Duration
     Ok(limits) => limits,
     Err(_) => panic!("TEST_LIMITS must be valid"),
 };
-
-/// Logs every acknowledgement. A test about them passes its own sink instead.
-struct LogAcks;
-
-#[async_trait]
-impl<M: MessageMetadata> AckReport<M> for LogAcks {
-    async fn acknowledged(&self, peer: M::PeerId, messages: &[M]) -> Result<(), String> {
-        log::debug!(target: "ism", "[TEST] peer {peer} acknowledged {} message(s)", messages.len());
-        Ok(())
-    }
-}
-
-/// `TEST_LIMITS` with acknowledgements logged.
-pub fn test_queues<M: MessageMetadata>() -> Queues<M> {
-    Queues {
-        limits: TEST_LIMITS,
-        on_acknowledged: Arc::new(LogAcks),
-    }
-}
 
 type Mailbox<M> = Arc<
     RwLock<

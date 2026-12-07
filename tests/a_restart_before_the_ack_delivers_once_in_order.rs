@@ -11,7 +11,7 @@ mod support;
 
 use async_trait::async_trait;
 use intersession_layer_messaging::testing::{
-    InMemoryBackend, InMemoryNetwork, TestMessage, TEST_LIMITS,
+    test_queues, InMemoryBackend, InMemoryNetwork, TestMessage, TEST_LIMITS,
 };
 use intersession_layer_messaging::{Backend, IlmOptions, MessageMetadata, Queues, ILM};
 use intersession_layer_messaging::{
@@ -69,6 +69,7 @@ fn reporting() -> (Queues<TestMessage>, Acks) {
         Queues {
             limits: TEST_LIMITS,
             on_acknowledged: Arc::new(tx),
+            ..test_queues()
         },
         rx,
     )

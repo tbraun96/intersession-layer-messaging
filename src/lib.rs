@@ -23,7 +23,10 @@ mod acknowledged;
 mod backend;
 pub mod capabilities;
 pub mod compression;
+pub mod delivery;
 mod expiry;
+mod fanout;
+mod fanout_ilm;
 pub mod frame;
 mod frontier;
 mod inbound;
@@ -37,6 +40,9 @@ mod skip;
 mod wire_path;
 
 pub use backend::{Backend, QueueKind, Queued};
+pub use delivery::{
+    Delivery, DeliveryPolicy, DeviceDirectory, EveryDevice, FirstDevice, JoinPolicy, Target,
+};
 pub use queues::{AckReport, QueueLimitKind, QueueLimits, QueueLimitsError, Queues};
 
 pub use capabilities::PeerCapabilities;
@@ -202,15 +208,23 @@ pub trait MessageMetadata: Debug + Send + Sync + 'static {
 
     type Contents: Clone + Send + Sync + 'static;
 
-    /// Whether `a` and `b` are the same account, so that a message queued for
-    /// one may be delivered through the other.
-    ///
-    /// A peer id may name one device of an account, each device with its own
-    /// numbering; a row queued for a device that is no longer linked would
-    /// otherwise wait for it for ever while the account is reachable through
-    /// another (renumber.rs). No default: an id type that is the account answers
-    /// `a == b`, and only the implementation knows which it is.
-    fn same_account(a: &Self::PeerId, b: &Self::PeerId) -> bool;
+    /// The account a message is addressed to: the person, whatever devices they
+    /// use. A peer id names one device, each with its own stream (fanout.rs).
+    type AccountId: Display
+        + Debug
+        + Hash
+        + Eq
+        + Copy
+        + Ord
+        + Serialize
+        + DeserializeOwned
+        + Send
+        + Sync
+        + 'static;
+
+    /// The account `device` belongs to. No default: an id type that is the
+    /// account answers with itself, and only the implementation knows which it is.
+    fn account_of(device: &Self::PeerId) -> Self::AccountId;
 
     fn source_id(&self) -> Self::PeerId;
     fn destination_id(&self) -> Self::PeerId;
@@ -437,6 +451,9 @@ where
     negotiation: Arc<Negotiation<M>>,
     limits: QueueLimits,
     on_acknowledged: Arc<dyn AckReport<M>>,
+    delivery: delivery::Delivery<M>,
+    /// Each message to an account and its copies, loaded on first use (fanout_ilm.rs).
+    fanouts: Arc<Mutex<Option<fanout::FanoutBook<M>>>>,
     /// Rows in the inbound queue: set from each full read, counted up per
     /// stored arrival in between, so the total cap costs no extra read.
     inbound_queued: Arc<AtomicUsize>,
@@ -508,6 +525,8 @@ where
             negotiation: Arc::new(Negotiation::new(&options)),
             limits: queues.limits,
             on_acknowledged: queues.on_acknowledged,
+            delivery: queues.delivery,
+            fanouts: Arc::new(Mutex::new(None)),
             inbound_queued: Arc::new(AtomicUsize::new(0)),
         };
 
@@ -535,6 +554,8 @@ where
             negotiation: self.negotiation.clone(),
             limits: self.limits,
             on_acknowledged: self.on_acknowledged.clone(),
+            delivery: self.delivery.clone(),
+            fanouts: self.fanouts.clone(),
             inbound_queued: self.inbound_queued.clone(),
         }
     }
@@ -793,6 +814,11 @@ where
         self.outbound_may_have_work
             .store(!pending_messages.is_empty(), Ordering::Relaxed);
 
+        // The roster may have changed: copies for devices that joined are
+        // queued, and those for devices that left withdrawn, before the queue
+        // is read again next cycle (fanout_ilm.rs).
+        self.reconcile_devices().await;
+
         // Group messages by PeerId
         let mut grouped_messages: HashMap<M::PeerId, Vec<M>> = HashMap::new();
         for msg in pending_messages {
@@ -823,22 +849,8 @@ where
         futures::stream::iter(grouped_messages).for_each_concurrent(None, |(peer_id, messages)|  {
             async move {
                 if !connected_peers.contains(&peer_id) {
-                    // Delivery targets the account. A linked device of it takes
-                    // what was queued for one that is not. Taking the first one
-                    // listed is a routing choice, not "the" device.
-                    if let Some(linked) = connected_peers
-                        .iter()
-                        .find(|p| **p != peer_id && M::same_account(&peer_id, p))
-                    {
-                        let split = sent_through::split_acknowledged(
-                            messages,
-                            self.tracker.last_acked.get(&peer_id).map(|v| *v),
-                            self.tracker.sent_through_of(&peer_id),
-                        );
-                        self.report_acknowledged(peer_id, split.covered).await;
-                        self.move_to_device(peer_id, split.rest, *linked).await;
-                        return;
-                    }
+                    // Each device's copy waits for that device: every device
+                    // of an account receives every message (fanout.rs).
                     // Announced on the transition only: this cycle repeats
                     // five times a second for as long as the peer stays away.
                     if self.backoff.found_unreachable(peer_id) {
@@ -1375,6 +1387,16 @@ where
         contents: impl Into<M::Contents>,
         hint: Option<CompressionHint>,
     ) -> Result<(), NetworkError<M>> {
+        self.enqueue(to, contents, hint).await.map(|_| ())
+    }
+
+    /// Queues `contents` in `to`'s stream under the next id, and returns it.
+    pub(crate) async fn enqueue(
+        &self,
+        to: M::PeerId,
+        contents: impl Into<M::Contents>,
+        hint: Option<CompressionHint>,
+    ) -> Result<M::MessageId, NetworkError<M>> {
         let my_id = self.network.local_id();
         let next_id_for_this_peer_conn = self
             .tracker
@@ -1389,7 +1411,7 @@ where
                 .record_hint(to, next_id_for_this_peer_conn, hint);
         }
         match self.send_raw_message(message).await {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(next_id_for_this_peer_conn),
             Err(err) => {
                 self.negotiation.forget_hint(to, next_id_for_this_peer_conn);
                 // The id was minted above but the message never entered the

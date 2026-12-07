@@ -84,33 +84,37 @@ pub enum QueueLimitKind {
     Total,
 }
 
-/// Where acknowledged outbound messages are reported: the only way the layer
-/// above learns that a message reached the peer's application.
+/// Where delivered messages are reported: the only way the layer above learns
+/// that a message reached its account (the second tick).
 ///
-/// Called BEFORE the rows leave the queue, with the rows themselves. An `Err`
-/// keeps them queued, and they are reported again on a later cycle, so a report
-/// that could not be recorded is never lost with the row. An implementation
-/// must therefore be idempotent.
+/// Called once per message, when the `DeliveryPolicy` first says it is
+/// delivered, and BEFORE anything that depends on it is let go of. An `Err`
+/// keeps it, and it is reported again on a later cycle, so a report that could
+/// not be recorded is never lost. An implementation must therefore be
+/// idempotent. A message sent to one device directly (`send_to`) is reported
+/// when that device acknowledges it.
 #[async_trait::async_trait]
 pub trait AckReport<M: MessageMetadata>: Send + Sync {
-    async fn acknowledged(&self, peer: M::PeerId, messages: &[M]) -> Result<(), String>;
+    async fn delivered(&self, account: M::AccountId, messages: &[M]) -> Result<(), String>;
 }
 
 #[async_trait::async_trait]
 impl<M: MessageMetadata + Clone> AckReport<M>
-    for citadel_io::tokio::sync::mpsc::UnboundedSender<(M::PeerId, Vec<M>)>
+    for citadel_io::tokio::sync::mpsc::UnboundedSender<(M::AccountId, Vec<M>)>
 {
-    async fn acknowledged(&self, peer: M::PeerId, messages: &[M]) -> Result<(), String> {
-        self.send((peer, messages.to_vec()))
-            .map_err(|_| "nobody is listening for acknowledgements".to_string())
+    async fn delivered(&self, account: M::AccountId, messages: &[M]) -> Result<(), String> {
+        self.send((account, messages.to_vec()))
+            .map_err(|_| "nobody is listening for deliveries".to_string())
     }
 }
 
-/// The queue bounds and the acknowledgement sink, passed together to `ILM::new`.
+/// The queue bounds, the delivery sink and who receives what, passed together
+/// to `ILM::new`.
 #[derive(Clone)]
 pub struct Queues<M: MessageMetadata> {
     pub limits: QueueLimits,
     pub on_acknowledged: Arc<dyn AckReport<M>>,
+    pub delivery: crate::delivery::Delivery<M>,
 }
 
 #[cfg(test)]

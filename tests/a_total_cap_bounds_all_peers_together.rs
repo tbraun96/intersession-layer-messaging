@@ -3,7 +3,9 @@
 //! A per-peer cap alone let many slow peers together grow the store without
 //! bound. Each refusal says which cap refused it and consumes no id.
 
-use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
+use intersession_layer_messaging::testing::{
+    test_queues, InMemoryBackend, InMemoryNetwork, TestMessage,
+};
 use intersession_layer_messaging::{
     IlmOptions, NetworkError, QueueLimitKind, QueueLimits, Queues, ILM,
 };
@@ -28,6 +30,7 @@ async fn sends_are_refused_at_the_per_peer_and_the_total_cap() {
     let queues = Queues {
         limits: QueueLimits::new(3, 4, HOUR).expect("limits"),
         on_acknowledged: Arc::new(acknowledged),
+        ..test_queues()
     };
     let backend = InMemoryBackend::<TestMessage>::new();
     // No peer is on the network, so nothing ever drains.

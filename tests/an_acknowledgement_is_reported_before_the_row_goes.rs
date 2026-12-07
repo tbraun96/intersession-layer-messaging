@@ -28,8 +28,8 @@ struct Flaky {
 
 #[async_trait]
 impl AckReport<TestMessage> for Flaky {
-    async fn acknowledged(&self, peer: usize, messages: &[TestMessage]) -> Result<(), String> {
-        assert_eq!(peer, BOB);
+    async fn delivered(&self, account: usize, messages: &[TestMessage]) -> Result<(), String> {
+        assert_eq!(account, BOB);
         self.attempts.fetch_add(1, Ordering::SeqCst);
         if self.refuse.load(Ordering::SeqCst) > 0 {
             self.refuse.fetch_sub(1, Ordering::SeqCst);
@@ -53,6 +53,7 @@ async fn a_report_that_failed_is_made_again_before_the_row_goes() {
     let queues = Queues {
         limits: TEST_LIMITS,
         on_acknowledged: report.clone(),
+        ..intersession_layer_messaging::testing::test_queues()
     };
     let network = InMemoryNetwork::<TestMessage>::new();
     let store = InMemoryBackend::<TestMessage>::new();

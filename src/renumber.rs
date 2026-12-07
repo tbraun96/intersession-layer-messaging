@@ -1,5 +1,4 @@
-//! Moving queued rows to new ids: past a frontier that overtook them, or onto
-//! another device of the same account.
+//! Moving queued rows to new ids, past a frontier that overtook them.
 //!
 //! A row is copied under its new id and only then removed under its old one,
 //! so a crash between the two leaves the message queued twice, never not at
@@ -50,6 +49,7 @@ where
             {
                 log::error!(target: "ism", "[ILM-RENUMBER] msg_id={} is now queued twice, as {id} too: {e:?}", row.message_id());
             }
+            self.fanout_renumbered(to, row.message_id(), id).await;
             first.get_or_insert(id);
         }
         first
@@ -78,15 +78,6 @@ where
             {
                 log::error!(target: "ism", "[ILM-RENUMBER] could not record the vacant ids through {vacant_through} for peer {peer}: {e:?}");
             }
-        }
-    }
-
-    /// The rows queued for `from`, a device that is not linked, go to `to`, a
-    /// linked device of the same account, in order, numbered in `to`'s stream.
-    pub(crate) async fn move_to_device(&self, from: M::PeerId, rows: Vec<M>, to: M::PeerId) {
-        let count = rows.len();
-        if self.move_rows(rows, to, None).await.is_some() {
-            log::warn!(target: "ism", "[ILM-RENUMBER] {count} message(s) queued for {from}, which is not linked, now go to {to} of the same account");
         }
     }
 }

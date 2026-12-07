@@ -5,7 +5,9 @@
 //! acknowledged, and the sender still has it; what matters is that its
 //! retransmission is accepted again rather than taken for a duplicate.
 
-use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
+use intersession_layer_messaging::testing::{
+    test_queues, InMemoryBackend, InMemoryNetwork, TestMessage,
+};
 use intersession_layer_messaging::{
     Backend, IlmOptions, MessageMetadata, Payload, QueueLimits, Queues, ILM,
 };
@@ -36,6 +38,7 @@ async fn start(
     let queues = Queues {
         limits,
         on_acknowledged: Arc::new(report),
+        ..test_queues()
     };
     let ilm = ILM::new(backend.clone(), tx, local, IlmOptions::LEGACY, queues)
         .await

@@ -1,10 +1,11 @@
-//! Reporting acknowledged rows to the layer above, then letting them go.
+//! What an acknowledgement from a device means to the layer above, then letting the rows go.
 //!
-//! The ACK is the only evidence that a message reached the peer's application,
-//! and the row is the only record of which message it was. So the report comes
-//! first and the row leaves only once the report was taken: a report that
-//! failed leaves the row at or below the acknowledged frontier, where the next
-//! outbound cycle finds it covered and reports it again (`AckReport`).
+//! The ACK is the only evidence that a copy reached that device's application, and the row is the
+//! only record of which copy it was. So the account-level record is updated, and any delivery it
+//! completes reported, before the rows leave: a report or a save that failed leaves them at or
+//! below the acknowledged frontier, where the next outbound cycle finds them covered and does this
+//! again (`AckReport`). A row no record holds was sent to that device directly (`send_to`) and is
+//! reported as delivered to the device's account.
 
 use crate::local_delivery::LocalDelivery;
 use crate::{Backend, MessageMetadata, UnderlyingSessionTransport, ILM};
@@ -21,11 +22,21 @@ where
         if rows.is_empty() {
             return;
         }
-        if let Err(e) = self.on_acknowledged.acknowledged(peer, &rows).await {
-            log::error!(target: "ism", "[ILM-ACKED] could not report {} acknowledged message(s) to peer {peer}; kept, reported again next cycle: {e}", rows.len());
-            return;
-        }
         let ids: Vec<M::MessageId> = rows.iter().map(|m| m.message_id()).collect();
+        let Some(unrecorded) = self.fanout_acknowledged(peer, &ids).await else {
+            return;
+        };
+        let direct: Vec<M> = rows
+            .into_iter()
+            .filter(|m| unrecorded.contains(&m.message_id()))
+            .collect();
+        let account = M::account_of(&peer);
+        if !direct.is_empty() {
+            if let Err(e) = self.on_acknowledged.delivered(account, &direct).await {
+                log::error!(target: "ism", "[ILM-ACKED] could not report {} message(s) delivered to {peer}; kept, reported again next cycle: {e}", direct.len());
+                return;
+            }
+        }
         // One operation, not one per id: a cumulative ACK retires a whole window.
         if let Err(e) = self.backend.clear_messages_outbound(peer, &ids).await {
             log::error!(target: "ism", "Failed to clear ACKed messages {ids:?}: {e:?}");
