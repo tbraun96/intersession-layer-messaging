@@ -18,6 +18,9 @@ const FANOUTS_KEY: &str = "ilm_fanouts";
 
 type Book<'a, M> = MutexGuard<'a, Option<FanoutBook<M>>>;
 
+#[path = "fanout_report.rs"]
+mod report;
+
 impl<M, B, L, N> ILM<M, B, L, N>
 where
     M: MessageMetadata + Clone + Send + Sync + Serialize + for<'de> Deserialize<'de> + 'static,
@@ -119,7 +122,7 @@ where
         device: M::PeerId,
         ids: &[M::MessageId],
     ) -> Option<Vec<M::MessageId>> {
-        let mut guard = match self.book().await {
+        let guard = match self.book().await {
             Ok(guard) => guard,
             Err(e) => {
                 log::error!(target: "ism", "[ILM-FANOUT] the record could not be read; acknowledged copies kept: {e:?}");
@@ -131,40 +134,15 @@ where
         if unrecorded.len() == ids.len() {
             return Some(unrecorded);
         }
-        self.report_and_save(&mut guard, next)
+        self.save_then_report(guard, next)
             .await
             .then_some(unrecorded)
-    }
-
-    /// Reports every record now delivered, drops the settled ones and saves. False when the save
-    /// failed; a failed report is retried by the next cycle's `reconcile_devices`.
-    async fn report_and_save(&self, guard: &mut Book<'_, M>, mut next: FanoutBook<M>) -> bool {
-        for (serial, account, message) in next.to_report(self.delivery.policy.as_ref()) {
-            match self
-                .on_acknowledged
-                .delivered(account, std::slice::from_ref(&message))
-                .await
-            {
-                Ok(()) => next.reported(serial),
-                Err(e) => {
-                    log::error!(target: "ism", "[ILM-FANOUT] could not report a delivery to account {account}; reported again next cycle: {e}")
-                }
-            }
-        }
-        next.drop_settled();
-        match self.save(guard, next).await {
-            Ok(()) => true,
-            Err(e) => {
-                log::error!(target: "ism", "[ILM-FANOUT] the record could not be saved; done again next cycle: {e:?}");
-                false
-            }
-        }
     }
 
     /// Queues copies for devices that joined an account and withdraws those of devices that left,
     /// then reports and settles what that changed.
     pub(crate) async fn reconcile_devices(&self) {
-        let Ok(mut guard) = self.book().await else {
+        let Ok(guard) = self.book().await else {
             return;
         };
         let Some(book) = guard.as_ref().filter(|b| !b.records.is_empty()) else {
@@ -202,7 +180,7 @@ where
                 }
             }
         }
-        self.report_and_save(&mut guard, next).await;
+        self.save_then_report(guard, next).await;
     }
 
     pub(crate) async fn fanout_renumbered(

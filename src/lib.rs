@@ -454,6 +454,9 @@ where
     delivery: delivery::Delivery<M>,
     /// Each message to an account and its copies, loaded on first use (fanout_ilm.rs).
     fanouts: Arc<Mutex<Option<fanout::FanoutBook<M>>>>,
+    /// Records whose delivery is being reported now, with the record released: a cycle that
+    /// meets one unreported leaves it to that report (fanout_ilm.rs `save_then_report`).
+    reporting: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
     /// Rows in the inbound queue: set from each full read, counted up per
     /// stored arrival in between, so the total cap costs no extra read.
     inbound_queued: Arc<AtomicUsize>,
@@ -527,6 +530,7 @@ where
             on_acknowledged: queues.on_acknowledged,
             delivery: queues.delivery,
             fanouts: Arc::new(Mutex::new(None)),
+            reporting: Arc::default(),
             inbound_queued: Arc::new(AtomicUsize::new(0)),
         };
 
@@ -556,6 +560,7 @@ where
             on_acknowledged: self.on_acknowledged.clone(),
             delivery: self.delivery.clone(),
             fanouts: self.fanouts.clone(),
+            reporting: self.reporting.clone(),
             inbound_queued: self.inbound_queued.clone(),
         }
     }
