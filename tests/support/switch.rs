@@ -17,6 +17,8 @@ pub struct Switches {
     held: Arc<Mutex<Vec<OutboundFrame<TestMessage>>>>,
     pub refuse_data: Arc<AtomicBool>,
     pub stall_after_data: Arc<AtomicBool>,
+    /// The node sees no peer connected, so it sends nothing, while it still hears them.
+    pub hide_peers: Arc<AtomicBool>,
     /// Notified when a data frame has left and the sender stalled.
     pub stalled: Arc<Notify>,
 }
@@ -25,6 +27,9 @@ pub struct Switches {
 pub struct Switched {
     pub inner: InMemoryNetwork<TestMessage>,
     pub switches: Switches,
+    /// Who this node says it is, when not the address it listens on: a second instance of a
+    /// node, live beside the one that holds the address.
+    pub speaks_as: Option<usize>,
 }
 
 impl Switched {
@@ -68,10 +73,13 @@ impl UnderlyingSessionTransport for Switched {
     }
 
     async fn connected_peers(&self) -> Vec<usize> {
+        if self.switches.hide_peers.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         self.inner.connected_peers().await
     }
 
     fn local_id(&self) -> usize {
-        self.inner.local_id()
+        self.speaks_as.unwrap_or_else(|| self.inner.local_id())
     }
 }
