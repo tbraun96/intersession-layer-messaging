@@ -3,7 +3,8 @@
 //!
 //! A message to an account is queued once per device, in each device's own stream, under that
 //! stream's id. The record ties those copies together: the message is delivered when the
-//! [`DeliveryPolicy`] says so (reported once), and the record goes when it is [`settled`].
+//! [`DeliveryPolicy`] says so (reported: fanout_report.rs), and the record goes when it is
+//! [`settled`].
 
 use crate::delivery::{settled, DeliveryPolicy, Target};
 use crate::MessageMetadata;
