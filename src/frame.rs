@@ -34,7 +34,7 @@ pub enum FrameExtensions<Id> {
     /// peer does not look. Never on a data frame.
     Advertise(PeerCapabilities),
     /// On a Poll only: the advertisement, plus this node's statement that every
-    /// id at or below `expired_through` toward the receiver expired unsent and
+    /// id at or below `expired_through` toward the receiver is vacant (skip.rs) and
     /// will never come. The receiver moves its delivery frontier past them
     /// instead of holding everything behind the hole. A transport carries it
     /// where a legacy peer does not look, so a legacy peer reads the plain

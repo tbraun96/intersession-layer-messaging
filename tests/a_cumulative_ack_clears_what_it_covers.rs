@@ -27,6 +27,9 @@
 //! sent, acked and cleared — so this is a stall and a window reset per stale
 //! row, not a permanent block. Seven lost ACKs cost seventy seconds of stalled
 //! queue for that peer.
+//!
+//! Each case marks its rows sent first: an ACK clears only what went out
+//! (sent_through.rs).
 
 use intersession_layer_messaging::testing::test_queues;
 use intersession_layer_messaging::testing::{InMemoryBackend, InMemoryNetwork, TestMessage};
@@ -87,6 +90,8 @@ async fn an_ack_clears_every_id_at_or_below_it() {
     )
     .await
     .expect("ILM");
+    let sent = ilm.tracker_for_tests();
+    sent.mark_sent(PEER, 3).await.expect("sent");
 
     // Only the highest ACK survives the link — the case SEND_WINDOW is sized
     // for. 1 and 2 are acknowledged by it, cumulatively.
@@ -153,6 +158,8 @@ async fn an_ack_leaves_higher_ids_alone() {
     )
     .await
     .expect("ILM");
+    let sent = ilm.tracker_for_tests();
+    sent.mark_sent(PEER, 4).await.expect("sent");
 
     inbox
         .send_to_peer(
@@ -227,6 +234,8 @@ async fn a_cumulative_ack_costs_one_store_operation() {
     )
     .await
     .expect("ILM");
+    let sent = ilm.tracker_for_tests();
+    sent.mark_sent(PEER, WINDOW).await.expect("sent");
 
     inbox
         .send_to_peer(

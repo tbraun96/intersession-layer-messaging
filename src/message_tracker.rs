@@ -40,6 +40,11 @@ pub struct MessageTracker<M: MessageMetadata, B: Backend<M>> {
     /// Per peer, the highest id this node expired from its outbound queue
     /// without an acknowledgement. Outstanding until `last_acked` reaches it.
     pub expired_through: DashMap<M::PeerId, M::MessageId>,
+    /// Per peer, the highest id this node has ever put on the wire. Unlike
+    /// `last_sent` it is never cleared by a resync, so it can tell a row the
+    /// peer's frontier covers because it was delivered from one it covers
+    /// without ever having been sent (sent_through.rs).
+    pub sent_through: DashMap<M::PeerId, M::MessageId>,
     /// Serialises the read-modify-write of `last_delivered` around a commit.
     pub(crate) commit_lock: citadel_io::tokio::sync::Mutex<()>,
     pub backend: Arc<B>,
@@ -59,6 +64,7 @@ where
             has_delivered: Default::default(),
             probing: Default::default(),
             expired_through: Default::default(),
+            sent_through: Default::default(),
             commit_lock: Default::default(),
             last_received_from: Default::default(),
             last_delivered: Default::default(),
@@ -75,6 +81,7 @@ where
             "last_received_from",
             "last_delivered",
             "expired_through",
+            "sent_through",
         ];
         let results = tracker.backend.load_values_batched(&keys).await?;
 
@@ -120,6 +127,13 @@ where
                 tracker.expired_through = map;
             }
         }
+
+        let stored_sent_through: Option<DashMap<M::PeerId, M::MessageId>> = results
+            .get(7)
+            .and_then(|bytes| bytes.as_ref())
+            .and_then(|bytes| bincode2::deserialize(bytes).ok());
+        // Before the stale `last_sent` entries are cleared below.
+        tracker.adopt_sent_through(stored_sent_through).await?;
 
         // A store written before this field existed has no `last_delivered`,
         // and the frontier decides whether an arriving message may be
@@ -283,9 +297,15 @@ where
         msg_id: M::MessageId,
     ) -> Result<(), BackendError<M>> {
         self.last_sent.insert(peer_id, msg_id);
-        self.backend
-            .store_value("last_sent", &bincode2::serialize(&self.last_sent).unwrap())
-            .await
+        self.raise_sent_through(peer_id, msg_id);
+        let entries: Vec<(&str, Vec<u8>)> = vec![
+            ("last_sent", bincode2::serialize(&self.last_sent).unwrap()),
+            (
+                "sent_through",
+                bincode2::serialize(&self.sent_through).unwrap(),
+            ),
+        ];
+        self.backend.store_values_batched(&entries).await
     }
 
     pub async fn get_next_id(&self, peer_id: M::PeerId) -> Result<M::MessageId, BackendError<M>> {
@@ -318,7 +338,7 @@ where
     /// message arrives as `n+1` with `n` missing: the receiver holds it behind
     /// the gap, and delivery is strictly ordered, so it would wait until the
     /// missing id expired at the sender. One refused send would stall that
-    /// peer for a whole outbound TTL.
+    /// peer until something closed the gap.
     ///
     /// Only the id at the head of the counter can be returned. If something
     /// else minted in between, `next_unique_id` has already moved past it and

@@ -1,5 +1,12 @@
-//! How much the two queues may hold and for how long, and where an expired
-//! message is reported.
+//! How much the two queues may hold, how long an undelivered inbound row may
+//! wait, and where an acknowledged outbound message is reported.
+//!
+//! An outbound message has no lifetime. It stays queued until the peer's ILM
+//! acknowledges it: there was a TTL, and a message that outlived it was
+//! dropped and the peer told to skip it, which a person saw as a message shown
+//! sent that never arrived. The bound on the outbound queue is its caps, which
+//! refuse a send at the door (`NetworkError::QueueFull`) where the caller can
+//! say so, never a removal later where nobody is told.
 //!
 //! There is no `Default` here, on purpose, exactly as for `IlmOptions`: a cap
 //! or a lifetime picked by this crate would be a silent decision about every
@@ -15,7 +22,6 @@ use std::time::Duration;
 pub struct QueueLimits {
     max_pending_per_peer: usize,
     max_pending_total: usize,
-    outbound_ttl: Duration,
     inbound_ttl: Duration,
 }
 
@@ -26,7 +32,7 @@ pub enum QueueLimitsError {
     ZeroCap,
     /// The per-peer cap can never be reached past a smaller total.
     PerPeerAboveTotal,
-    /// A zero lifetime expires every message the moment it is queued.
+    /// A zero lifetime drops every inbound row the moment it is queued.
     ZeroTtl,
 }
 
@@ -35,11 +41,11 @@ impl QueueLimits {
     ///   have queued before sends to it are refused.
     /// * `max_pending_total` -- the same across ALL peers, applied to the
     ///   outbound queue on send and to the inbound queue on arrival.
-    /// * `outbound_ttl` / `inbound_ttl` -- how long a row may wait in each queue.
+    /// * `inbound_ttl` -- how long an arrived row may wait undelivered. It is
+    ///   unacknowledged, so the sender, which still holds it, sends it again.
     pub const fn new(
         max_pending_per_peer: usize,
         max_pending_total: usize,
-        outbound_ttl: Duration,
         inbound_ttl: Duration,
     ) -> Result<Self, QueueLimitsError> {
         if max_pending_per_peer == 0 || max_pending_total == 0 {
@@ -48,13 +54,12 @@ impl QueueLimits {
         if max_pending_per_peer > max_pending_total {
             return Err(QueueLimitsError::PerPeerAboveTotal);
         }
-        if outbound_ttl.is_zero() || inbound_ttl.is_zero() {
+        if inbound_ttl.is_zero() {
             return Err(QueueLimitsError::ZeroTtl);
         }
         Ok(Self {
             max_pending_per_peer,
             max_pending_total,
-            outbound_ttl,
             inbound_ttl,
         })
     }
@@ -65,10 +70,6 @@ impl QueueLimits {
 
     pub const fn max_pending_total(&self) -> usize {
         self.max_pending_total
-    }
-
-    pub const fn outbound_ttl(&self) -> Duration {
-        self.outbound_ttl
     }
 
     pub const fn inbound_ttl(&self) -> Duration {
@@ -83,41 +84,37 @@ pub enum QueueLimitKind {
     Total,
 }
 
-/// An outbound message that was never acknowledged within `outbound_ttl` and
-/// has been removed from the queue.
+/// Where delivered messages are reported: the only way the layer above learns
+/// that a message reached its account (the second tick).
 ///
-/// "Never acknowledged", not "never delivered": the peer may have delivered it
-/// and lost the ACK. What is certain is that ILM will not send it again, and
-/// that the peer has been told to move its delivery frontier past it.
-#[derive(Debug)]
-pub struct Expired<M: MessageMetadata> {
-    pub message: M,
-    pub queued_at_ms: u64,
+/// Called once per message, when the `DeliveryPolicy` first says it is
+/// delivered, and BEFORE anything that depends on it is let go of. An `Err`
+/// keeps it, and it is reported again on a later cycle, so a report that could
+/// not be recorded is never lost. An implementation must therefore be
+/// idempotent. A message sent to one device directly (`send_to`) is reported
+/// when that device acknowledges it.
+#[async_trait::async_trait]
+pub trait AckReport<M: MessageMetadata>: Send + Sync {
+    async fn delivered(&self, account: M::AccountId, messages: &[M]) -> Result<(), String>;
 }
 
-/// Where expired messages are reported. Called once per message, in id order
-/// per peer.
-pub trait ExpiryReport<M: MessageMetadata>: Send + Sync {
-    fn expired(&self, expired: Expired<M>);
-}
-
-impl<M: MessageMetadata> ExpiryReport<M>
-    for citadel_io::tokio::sync::mpsc::UnboundedSender<Expired<M>>
+#[async_trait::async_trait]
+impl<M: MessageMetadata + Clone> AckReport<M>
+    for citadel_io::tokio::sync::mpsc::UnboundedSender<(M::AccountId, Vec<M>)>
 {
-    fn expired(&self, expired: Expired<M>) {
-        if let Err(unreported) = self.send(expired) {
-            // The receiver is gone, so nobody can be told; say so loudly
-            // rather than drop the report in silence.
-            log::error!(target: "ism", "[ILM-EXPIRED] nobody is listening for expiry reports; msg_id={} to peer {} expired unreported", unreported.0.message.message_id(), unreported.0.message.destination_id());
-        }
+    async fn delivered(&self, account: M::AccountId, messages: &[M]) -> Result<(), String> {
+        self.send((account, messages.to_vec()))
+            .map_err(|_| "nobody is listening for deliveries".to_string())
     }
 }
 
-/// The queue bounds and the expiry sink, passed together to `ILM::new`.
+/// The queue bounds, the delivery sink and who receives what, passed together
+/// to `ILM::new`.
 #[derive(Clone)]
 pub struct Queues<M: MessageMetadata> {
     pub limits: QueueLimits,
-    pub on_expired: Arc<dyn ExpiryReport<M>>,
+    pub on_acknowledged: Arc<dyn AckReport<M>>,
+    pub delivery: crate::delivery::Delivery<M>,
 }
 
 #[cfg(test)]
@@ -128,7 +125,7 @@ mod tests {
 
     #[test]
     fn sensible_limits_are_accepted() {
-        let limits = QueueLimits::new(4, 16, HOUR, HOUR).expect("valid");
+        let limits = QueueLimits::new(4, 16, HOUR).expect("valid");
         assert_eq!(limits.max_pending_per_peer(), 4);
         assert_eq!(limits.max_pending_total(), 16);
     }
@@ -136,19 +133,15 @@ mod tests {
     #[test]
     fn unusable_limits_are_refused() {
         assert_eq!(
-            QueueLimits::new(0, 16, HOUR, HOUR),
+            QueueLimits::new(0, 16, HOUR),
             Err(QueueLimitsError::ZeroCap)
         );
         assert_eq!(
-            QueueLimits::new(32, 16, HOUR, HOUR),
+            QueueLimits::new(32, 16, HOUR),
             Err(QueueLimitsError::PerPeerAboveTotal)
         );
         assert_eq!(
-            QueueLimits::new(4, 16, Duration::ZERO, HOUR),
-            Err(QueueLimitsError::ZeroTtl)
-        );
-        assert_eq!(
-            QueueLimits::new(4, 16, HOUR, Duration::ZERO),
+            QueueLimits::new(4, 16, Duration::ZERO),
             Err(QueueLimitsError::ZeroTtl)
         );
     }

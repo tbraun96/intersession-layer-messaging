@@ -5,7 +5,7 @@
 //! held message was delivered out of order, the frontier jumped the gap, and a
 //! set of "skipped" ids let the missing one through late if it ever turned up.
 //! Ordering is now strict: a gap is filled by the sender's retransmission, or
-//! closed by the sender's expiry notice, and nothing in between.
+//! closed by the sender's vacancy notice, and nothing in between.
 //!
 //! The receipt timestamps are backdated far past the old patience, so the old
 //! behaviour would deliver within one poll; these tests fail if it comes back.

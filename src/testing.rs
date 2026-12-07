@@ -3,10 +3,14 @@ use serde::{Deserialize, Serialize};
 
 mod backend;
 mod flaky;
-pub use backend::{test_queues, InMemoryBackend, TEST_LIMITS};
+pub use backend::{InMemoryBackend, TEST_LIMITS};
+mod queues;
 pub use flaky::{Fault, FlakyBackend};
+pub use queues::{delivery_to, test_queues};
 mod network;
 pub use network::{InMemoryMessageQueue, InMemoryNetwork};
+mod devices;
+pub use devices::{Address, DeviceMessage, Roster};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TestMessage {
@@ -20,6 +24,12 @@ impl MessageMetadata for TestMessage {
     type PeerId = usize;
     type MessageId = usize;
     type Contents = Vec<u8>;
+    /// Each id is its own account here; a test about devices brings its own message type.
+    type AccountId = usize;
+
+    fn account_of(device: &usize) -> usize {
+        *device
+    }
 
     fn source_id(&self) -> Self::PeerId {
         self.source_id
@@ -258,6 +268,13 @@ mod tests {
 
         message_system
             .send_raw_message(message.clone())
+            .await
+            .unwrap();
+        // Peer 2 is not on this network, so mark it sent as the wire would: an
+        // ACK clears only what went out (sent_through.rs).
+        message_system
+            .tracker_for_tests()
+            .mark_sent(2, 1)
             .await
             .unwrap();
 

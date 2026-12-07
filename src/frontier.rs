@@ -93,8 +93,12 @@ where
         self.last_acked.contains_key(peer) && !self.probing.contains_key(peer)
     }
 
-    /// Record that everything up to `through` toward `peer` expired unsent.
-    pub(crate) async fn record_expired_through(
+    /// Record that no message toward `peer` will ever carry an id at or below
+    /// `through`, so the peer may move its frontier past them (skip.rs). Ids
+    /// vacated when unsent rows were renumbered past a frontier (renumber.rs);
+    /// an older build wrote the same record when its outbound TTL dropped rows,
+    /// and the notice for such a record is still sent until it is acknowledged.
+    pub(crate) async fn record_vacated_through(
         &self,
         peer: M::PeerId,
         through: M::MessageId,

@@ -38,6 +38,11 @@ impl MessageMetadata for SeededMessage {
     type PeerId = usize;
     type MessageId = usize;
     type Contents = Vec<u8>;
+    type AccountId = usize;
+
+    fn account_of(device: &usize) -> usize {
+        *device
+    }
 
     fn source_id(&self) -> Self::PeerId {
         self.source_id

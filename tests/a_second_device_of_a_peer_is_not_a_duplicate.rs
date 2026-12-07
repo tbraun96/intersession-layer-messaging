@@ -49,6 +49,11 @@ impl MessageMetadata for Message {
     type PeerId = Address;
     type MessageId = u64;
     type Contents = Vec<u8>;
+    type AccountId = u64;
+
+    fn account_of(device: &Address) -> u64 {
+        device.cid
+    }
 
     fn source_id(&self) -> Address {
         self.source

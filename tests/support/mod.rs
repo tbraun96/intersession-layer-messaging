@@ -6,7 +6,9 @@
 
 #![allow(dead_code)]
 
+pub mod accounts;
 pub mod pair;
+pub mod switch;
 
 use async_trait::async_trait;
 use citadel_io::tokio::sync::Mutex;
